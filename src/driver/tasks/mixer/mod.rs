@@ -120,6 +120,9 @@ impl Drop for Mixer {
     }
 }
 
+const DAVE_MAX_OVERHEAD: usize = 24;
+
+#[inline]
 fn new_encoder(bitrate: Bitrate, mix_mode: MixMode) -> Result<OpusEncoder> {
     let mut encoder = OpusEncoder::new(SAMPLE_RATE, mix_mode.to_opus(), CodingMode::Audio)?;
     encoder.set_bitrate(bitrate)?;
@@ -771,18 +774,19 @@ impl Mixer {
         let crypto_mode = conn.crypto_state.kind();
         let first_payload_byte = crypto_mode.payload_prefix_len();
         let total_payload_space = payload.len() - crypto_mode.payload_suffix_len();
+        let max_opus_end = total_payload_space.saturating_sub(DAVE_MAX_OVERHEAD);
 
         // If passthrough, Opus payload in place already.
-        // Else encode into buffer with space for AEAD encryption headers.
+        // Else encode into buffer with space for AEAD encryption headers and DAVE overhead.
         let mut payload_len = match mix_len {
             MixType::Passthrough(opus_len) => opus_len,
             MixType::MixedPcm(_samples) => self.encoder.encode_float(
                 &send_buffer[..self.config.mix_mode.sample_count_in_frame()],
-                &mut payload[first_payload_byte..total_payload_space],
+                &mut payload[first_payload_byte..max_opus_end],
             )?,
         };
 
-        if conn.dave_protocol_version.load(Ordering::Relaxed) != 0 {
+        if conn.dave_protocol_version.load(Ordering::Acquire) != 0 {
             if let Some(ref mut dave_session) = *conn.dave_session.write().unwrap() {
                 if dave_session.is_ready() {
                     if !dave_session.can_encrypt() {
@@ -795,11 +799,18 @@ impl Mixer {
                         )?
                         .into_owned();
                     payload_len = encrypted.len();
+                    if first_payload_byte + payload_len > total_payload_space {
+                        return Err(Error::DaveEncrypt);
+                    }
 
                     payload[first_payload_byte..first_payload_byte + payload_len]
                         .copy_from_slice(&encrypted);
                 }
             }
+        }
+
+        if first_payload_byte + payload_len > total_payload_space {
+            return Err(Error::Other);
         }
 
         let final_payload_size = conn
@@ -821,7 +832,7 @@ impl Mixer {
     }
 
     #[inline]
-    pub(crate) fn send_packet(&self, packet: &[u8]) -> Result<()> {
+    pub(crate) fn send_packet(&self, packet: &[u8]) -> Result<bool> {
         #[cfg(test)]
         let send_status = if let Some(OutputMode::Raw(tx)) = &self.config.override_connection {
             // This case has been handled before buffer clearing in `mix_and_build_packet`.
@@ -835,9 +846,16 @@ impl Mixer {
         #[cfg(not(test))]
         let send_status = self.send_packet_(packet);
 
-        send_status.or_else(Error::disarm_would_block)?;
-
-        Ok(())
+        match send_status {
+            Ok(()) => Ok(true),
+            Err(Error::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::WouldBlock => {
+                tracing::warn!(
+                    "UDP send returned WouldBlock; packet dropped without advancing RTP sequence"
+                );
+                Ok(false)
+            },
+            Err(e) => Err(e),
+        }
     }
 
     #[inline]
@@ -995,8 +1013,12 @@ impl Mixer {
             "FATAL: Too few bytes in self.packet for RTP header.\
                 (Blame: VOICE_PACKET_MAX?)",
         );
+        let crypto_mode = self.crypto_mode();
         let payload = rtp.payload_mut();
-        let opus_frame = &mut payload[self.crypto_mode().payload_prefix_len()..];
+        let pre_len = crypto_mode.payload_prefix_len();
+        let post_len = crypto_mode.payload_suffix_len() + DAVE_MAX_OVERHEAD;
+        let opus_end = payload.len().saturating_sub(post_len).max(pre_len);
+        let opus_frame = &mut payload[pre_len..opus_end];
 
         // Opus frame passthrough.
         // This requires that we have only one PLAYING track, who has volume 1.0, and an
