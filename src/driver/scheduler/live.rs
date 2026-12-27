@@ -250,14 +250,13 @@ impl Live {
 
         let end_of_work = pre_pkt_time;
         let mut migration = None;
+        let mut tick_overrun = false;
 
         if let Some(start_of_work) = self.start_of_work {
             let ns_cost = self.stats.store_compute_cost(end_of_work - start_of_work);
+            tick_overrun = ns_cost >= RESCHEDULE_THRESHOLD;
 
-            if self.config.move_expensive_tasks
-                && ns_cost >= RESCHEDULE_THRESHOLD
-                && self.ids.len() > 1
-            {
+            if self.config.move_expensive_tasks && tick_overrun && self.ids.len() > 1 {
                 let id = self.ids[worst_task.0];
                 let buffered = self.tasks[worst_task.0].config.async_frame_buffering;
                 // A single scheduling delay does not establish that a buffered mixer is expensive.
@@ -290,6 +289,11 @@ impl Live {
 
         // Send all.
         self.start_of_work = Some(Instant::now());
+        let mut batch = TickBatch {
+            ticks: 1,
+            tick_overruns: u64::from(tick_overrun),
+            ..TickBatch::default()
+        };
         for (i, (packet_len, mixer)) in self
             .packet_lens
             .iter_mut()
@@ -300,8 +304,16 @@ impl Live {
             let packet = &mut self.packets[block][inner..];
             let sent = if *packet_len > 0 {
                 match mixer.send_packet(&packet[..*packet_len]) {
-                    Ok(sent) => sent,
+                    Ok(true) => {
+                        batch.packets_sent += 1;
+                        true
+                    },
+                    Ok(false) => {
+                        batch.packets_wouldblock += 1;
+                        false
+                    },
                     err @ Err(_) => {
+                        batch.packet_errors += 1;
                         rebuild_if_err(mixer, err, &mut self.to_cull, i);
                         false
                     },
@@ -321,7 +333,16 @@ impl Live {
                 .audio_commands_events()
                 .and_then(|()| mixer.check_and_send_keepalive(self.start_of_work));
             rebuild_if_err(mixer, res, &mut self.to_cull, i);
+            let tm = std::mem::take(&mut mixer.tick_metrics);
+            batch.keepalives_sent += tm.keepalives_sent;
+            batch.frames_passthrough += tm.frames_passthrough;
+            batch.frames_mixed += tm.frames_mixed;
+            batch.frames_silence += tm.frames_silence;
+            batch.frames_nulled += tm.frames_nulled;
+            batch.frame_errors += tm.frame_errors;
+            batch.dave_encrypt_errors += tm.dave_encrypt_errors;
         }
+        self.global_stats.record_tick(&batch);
 
         // Retire a mixer only after sending its prepared packet. Moving a packet header
         // before transmission would discard audio and leave the replacement payload stale.
@@ -495,7 +516,6 @@ impl Live {
         if let Some((id, mut parked)) = self.remove_task(idx) {
             self.global_stats.move_mixer_to_idle();
             parked.last_cost = Some(cost);
-            #[cfg(test)]
             self.global_stats.record_migration();
             _ = self
                 .tx

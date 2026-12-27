@@ -37,7 +37,7 @@ pub use filter::{AudioFilter, CrossfadeSpec, FadeCurve};
 pub use mix_mode::MixMode;
 pub use scheduler::{
     get_default_scheduler, Config as SchedulerConfig, Error as SchedulerError, LiveStatBlock,
-    Mode as SchedulerMode, Scheduler,
+    Mode as SchedulerMode, Scheduler, SchedulerMetrics,
 };
 #[cfg(test)]
 pub use test_config::*;
@@ -61,7 +61,7 @@ use flume::{r#async::RecvFut, SendError, Sender};
 /// Opus encoder bitrate settings.
 pub use opus::Bitrate;
 use std::sync::{
-    atomic::{AtomicI64, Ordering},
+    atomic::{AtomicI64, AtomicU16, AtomicU64, AtomicU8, Ordering},
     Arc,
 };
 #[cfg(feature = "builtin-queue")]
@@ -70,6 +70,81 @@ use std::time::Duration;
 pub use tasks::disposal::DisposalThread;
 use tasks::message::CoreMessage;
 use tracing::instrument;
+
+/// Snapshot of per-connection voice telemetry exposed by [`Driver::stats`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DriverStats {
+    /// Voice gateway heartbeat ping in milliseconds, or `-1` when disconnected.
+    pub ping_ms: i64,
+    /// Active DAVE E2EE protocol version (`0` when disabled or passthrough).
+    pub dave_version: u16,
+    /// Negotiated transport encryption mode name, if connected.
+    pub crypto_mode: Option<&'static str>,
+    /// Total gateway/transport reconnects attempted by this driver.
+    pub reconnects: u64,
+    /// Total missed voice gateway heartbeat ACKs observed on this driver.
+    pub missed_heartbeats: u64,
+    /// Total completed DAVE MLS transitions on this driver.
+    pub dave_transitions: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct DriverTelemetry {
+    pub(crate) ping: AtomicI64,
+    pub(crate) dave_version: AtomicU16,
+    pub(crate) crypto_mode: AtomicU8,
+    pub(crate) reconnects: AtomicU64,
+    pub(crate) missed_heartbeats: AtomicU64,
+    pub(crate) dave_transitions: AtomicU64,
+}
+
+impl Default for DriverTelemetry {
+    fn default() -> Self {
+        Self {
+            ping: AtomicI64::new(-1),
+            dave_version: AtomicU16::new(0),
+            crypto_mode: AtomicU8::new(0),
+            reconnects: AtomicU64::new(0),
+            missed_heartbeats: AtomicU64::new(0),
+            dave_transitions: AtomicU64::new(0),
+        }
+    }
+}
+
+impl DriverTelemetry {
+    pub(crate) fn reset_connection(&self) {
+        self.ping.store(-1, Ordering::Release);
+        self.dave_version.store(0, Ordering::Release);
+        self.crypto_mode.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn set_crypto_mode(&self, mode: CryptoMode) {
+        let code = match mode {
+            CryptoMode::Aes256Gcm => 1,
+            CryptoMode::XChaCha20Poly1305 => 2,
+        };
+        self.crypto_mode.store(code, Ordering::Release);
+    }
+
+    fn crypto_mode_name(&self) -> Option<&'static str> {
+        match self.crypto_mode.load(Ordering::Acquire) {
+            1 => Some("aead_aes256_gcm_rtpsize"),
+            2 => Some("aead_xchacha20_poly1305_rtpsize"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> DriverStats {
+        DriverStats {
+            ping_ms: self.ping.load(Ordering::Acquire),
+            dave_version: self.dave_version.load(Ordering::Acquire),
+            crypto_mode: self.crypto_mode_name(),
+            reconnects: self.reconnects.load(Ordering::Relaxed),
+            missed_heartbeats: self.missed_heartbeats.load(Ordering::Relaxed),
+            dave_transitions: self.dave_transitions.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// The control object for a Discord voice connection, handling connection,
 /// mixing, encoding, en/decryption, and event generation.
@@ -81,7 +156,7 @@ pub struct Driver {
     config: Config,
     self_mute: bool,
     sender: Sender<CoreMessage>,
-    ping: Arc<AtomicI64>,
+    telemetry: Arc<DriverTelemetry>,
     // Making this an Option is an abhorrent hack to coerce the borrow checker
     // into letting us have an &TrackQueue at the same time as an &mut Driver.
     // This is probably preferable to cloning the driver: Arc<...> should be nonzero
@@ -98,30 +173,30 @@ impl Driver {
     #[inline]
     #[must_use]
     pub fn new(config: Config) -> Self {
-        let ping = Arc::new(AtomicI64::new(-1));
-        let sender = Self::start_inner(config.clone(), ping.clone());
+        let telemetry = Arc::new(DriverTelemetry::default());
+        let sender = Self::start_inner(config.clone(), telemetry.clone());
 
         Driver {
             config,
             self_mute: false,
             sender,
-            ping,
+            telemetry,
             #[cfg(feature = "builtin-queue")]
             queue: Some(TrackQueue::default()),
         }
     }
 
-    fn start_inner(config: Config, ping: Arc<AtomicI64>) -> Sender<CoreMessage> {
+    fn start_inner(config: Config, telemetry: Arc<DriverTelemetry>) -> Sender<CoreMessage> {
         let (tx, rx) = flume::unbounded();
 
-        tasks::start(config, rx, tx.clone(), ping);
+        tasks::start(config, rx, tx.clone(), telemetry);
 
         tx
     }
 
     fn restart_inner(&mut self) {
-        self.ping.store(-1, Ordering::Release);
-        self.sender = Self::start_inner(self.config.clone(), self.ping.clone());
+        self.telemetry.reset_connection();
+        self.sender = Self::start_inner(self.config.clone(), self.telemetry.clone());
 
         self.mute(self.self_mute);
     }
@@ -130,7 +205,13 @@ impl Driver {
     /// or `-1` when disconnected.
     #[must_use]
     pub fn ping_millis(&self) -> i64 {
-        self.ping.load(Ordering::Acquire)
+        self.telemetry.ping.load(Ordering::Acquire)
+    }
+
+    /// Returns a lock-free snapshot of connection telemetry for this voice driver.
+    #[must_use]
+    pub fn stats(&self) -> DriverStats {
+        self.telemetry.snapshot()
     }
 
     /// Connects to a voice channel using the specified server.

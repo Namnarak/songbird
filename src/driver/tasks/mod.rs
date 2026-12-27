@@ -11,6 +11,7 @@ pub(crate) mod ws;
 
 use super::connection::{error::Error as ConnectionError, Connection};
 use crate::{
+    driver::DriverTelemetry,
     events::{
         context_data::{DisconnectKind, DisconnectReason},
         internal_data::{InternalConnect, InternalDisconnect},
@@ -20,10 +21,7 @@ use crate::{
 };
 use flume::{Receiver, Sender};
 use message::*;
-use std::sync::{
-    atomic::{AtomicI64, Ordering},
-    Arc,
-};
+use std::sync::{atomic::Ordering, Arc};
 use tokio::{spawn, time::sleep as tsleep};
 use tracing::{debug, instrument, trace};
 
@@ -31,11 +29,11 @@ pub(crate) fn start(
     config: Config,
     rx: Receiver<CoreMessage>,
     tx: Sender<CoreMessage>,
-    ping: Arc<AtomicI64>,
+    telemetry: Arc<DriverTelemetry>,
 ) {
     spawn(async move {
         trace!("Driver started.");
-        runner(config, rx, tx, ping).await;
+        runner(config, rx, tx, telemetry).await;
         trace!("Driver finished.");
     });
 }
@@ -60,12 +58,12 @@ fn start_internals(core: Sender<CoreMessage>, config: &Config) -> Interconnect {
     ic
 }
 
-#[instrument(skip(rx, tx, ping))]
+#[instrument(skip(rx, tx, telemetry))]
 async fn runner(
     mut config: Config,
     rx: Receiver<CoreMessage>,
     tx: Sender<CoreMessage>,
-    ping: Arc<AtomicI64>,
+    telemetry: Arc<DriverTelemetry>,
 ) {
     let mut next_config: Option<Config> = None;
     let mut connection: Option<Connection> = None;
@@ -93,7 +91,7 @@ async fn runner(
                     // This allows the gateway component to keep sending join requests independent
                     // of driver failures.
                     connection = ConnectionRetryData::connect(tx, info, &mut attempt_idx)
-                        .attempt(&mut retrying, &interconnect, &config, &ping)
+                        .attempt(&mut retrying, &interconnect, &config, &telemetry)
                         .await;
                 } else {
                     // No reconnection was attempted as there's a valid, identical connection;
@@ -106,14 +104,14 @@ async fn runner(
                 if retry_idx == attempt_idx {
                     if let Some(progress) = retrying.take() {
                         connection = progress
-                            .attempt(&mut retrying, &interconnect, &config, &ping)
+                            .attempt(&mut retrying, &interconnect, &config, &telemetry)
                             .await;
                     }
                 }
             },
             CoreMessage::Disconnect => {
                 let last_conn = connection.take();
-                ping.store(-1, Ordering::Release);
+                telemetry.reset_connection();
                 drop(interconnect.mixer.send(MixerMessage::DropConn));
                 drop(interconnect.mixer.send(MixerMessage::RebuildEncoder));
 
@@ -134,7 +132,7 @@ async fn runner(
                 // if it *is* a match, the conn needs to die!
                 // (as the WS channel has truly given up the ghost).
                 let conn = if ws_idx == attempt_idx {
-                    ping.store(-1, Ordering::Release);
+                    telemetry.reset_connection();
                     drop(interconnect.mixer.send(MixerMessage::DropConn));
                     drop(interconnect.mixer.send(MixerMessage::RebuildEncoder));
                     connection.take()
@@ -191,6 +189,7 @@ async fn runner(
             },
             CoreMessage::Reconnect => {
                 if let Some(mut conn) = connection.take() {
+                    telemetry.reconnects.fetch_add(1, Ordering::Relaxed);
                     // try once: if interconnect, try again.
                     // if still issue, full connect.
                     let info = conn.info.clone();
@@ -216,7 +215,7 @@ async fn runner(
 
                     if full_connect {
                         connection = ConnectionRetryData::reconnect(info, &mut attempt_idx)
-                            .attempt(&mut retrying, &interconnect, &config, &ping)
+                            .attempt(&mut retrying, &interconnect, &config, &telemetry)
                             .await;
                     } else if let Some(ref connection) = &connection {
                         drop(interconnect.events.send(EventMessage::FireCoreEvent(
@@ -230,10 +229,11 @@ async fn runner(
             },
             CoreMessage::FullReconnect => {
                 if let Some(conn) = connection.take() {
+                    telemetry.reconnects.fetch_add(1, Ordering::Relaxed);
                     let info = conn.info.clone();
 
                     connection = ConnectionRetryData::reconnect(info, &mut attempt_idx)
-                        .attempt(&mut retrying, &interconnect, &config, &ping)
+                        .attempt(&mut retrying, &interconnect, &config, &telemetry)
                         .await;
                 }
             },
@@ -241,7 +241,7 @@ async fn runner(
                 interconnect.restart_volatile_internals();
             },
             CoreMessage::Poison => {
-                ping.store(-1, Ordering::Release);
+                telemetry.reset_connection();
                 if let Some(conn) = connection.take() {
                     close_ws(&conn).await;
                 }
@@ -300,14 +300,14 @@ impl ConnectionRetryData {
         attempt_slot: &mut Option<Self>,
         interconnect: &Interconnect,
         config: &Config,
-        ping: &Arc<AtomicI64>,
+        telemetry: &Arc<DriverTelemetry>,
     ) -> Option<Connection> {
         match Connection::new(
             self.info.clone(),
             interconnect,
             config,
             self.idx,
-            ping.clone(),
+            telemetry.clone(),
         )
         .await
         {

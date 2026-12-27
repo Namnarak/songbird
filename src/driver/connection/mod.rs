@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     constants::*,
+    driver::DriverTelemetry,
     model::{
         payload::{Identify, Resume, SelectProtocol},
         Event as GatewayEvent, ProtocolData,
@@ -25,7 +26,7 @@ use flume::Sender;
 use serenity_voice_model::payload::DaveMlsKeyPackage;
 use socket2::Socket;
 use std::sync::{
-    atomic::{AtomicI64, AtomicU16, Ordering},
+    atomic::{AtomicU16, Ordering},
     Arc, RwLock,
 };
 use std::{net::IpAddr, num::NonZeroU16, str::FromStr};
@@ -45,16 +46,16 @@ impl Connection {
         interconnect: &Interconnect,
         config: &Config,
         idx: usize,
-        ping: Arc<AtomicI64>,
+        telemetry: Arc<DriverTelemetry>,
     ) -> Result<Connection> {
         if let Some(t) = config.driver_timeout {
             timeout(
                 t.into(),
-                Connection::new_inner(info, interconnect, config, idx, ping),
+                Connection::new_inner(info, interconnect, config, idx, telemetry),
             )
             .await?
         } else {
-            Connection::new_inner(info, interconnect, config, idx, ping).await
+            Connection::new_inner(info, interconnect, config, idx, telemetry).await
         }
     }
 
@@ -63,7 +64,7 @@ impl Connection {
         interconnect: &Interconnect,
         config: &Config,
         idx: usize,
-        ping: Arc<AtomicI64>,
+        telemetry: Arc<DriverTelemetry>,
     ) -> Result<Connection> {
         let url = generate_url(&info.endpoint)?;
 
@@ -191,6 +192,11 @@ impl Connection {
 
         let (cipher, dave_session, dave_protocol_version) =
             init_cipher(&mut client, &info, chosen_crypto, &ws_msg_tx).await?;
+        telemetry.set_crypto_mode(chosen_crypto);
+        telemetry.dave_version.store(
+            dave_protocol_version.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         let dave_session = Arc::new(RwLock::new(dave_session));
         let dave_protocol_version = Arc::new(dave_protocol_version);
 
@@ -250,7 +256,7 @@ impl Connection {
             hello.heartbeat_interval,
             idx,
             info.clone(),
-            ping.clone(),
+            telemetry.clone(),
             #[cfg(not(feature = "receive"))]
             dave_session,
             #[cfg(not(feature = "receive"))]
@@ -278,7 +284,7 @@ impl Connection {
             dave_protocol_version,
         ));
 
-        ping.store(0, Ordering::Release);
+        telemetry.ping.store(0, Ordering::Release);
 
         Ok(Connection {
             info,

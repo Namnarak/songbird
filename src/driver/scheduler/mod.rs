@@ -129,9 +129,16 @@ impl Scheduler {
         self.inner.stats.worker_threads()
     }
 
-    #[cfg(test)]
-    pub(crate) fn migrations(&self) -> u64 {
+    /// Returns the total number of migrations across worker threads.
+    #[must_use]
+    pub fn migrations(&self) -> u64 {
         self.inner.stats.migrations()
+    }
+
+    /// Returns a lock-free snapshot of scheduler packet, frame, and tick metrics.
+    #[must_use]
+    pub fn metrics(&self) -> SchedulerMetrics {
+        self.inner.stats.snapshot()
     }
 
     /// Request a list of handles to statistics for currently live workers.

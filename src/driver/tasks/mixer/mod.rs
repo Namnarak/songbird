@@ -106,6 +106,8 @@ pub struct Mixer {
     filter_scratch_b: Vec<f32>,
     filter_ring: VecDeque<f32>,
     crossfade: Option<ActiveCrossfade>,
+    pub(crate) tick_metrics: crate::driver::scheduler::TickBatch,
+    had_not_ready: bool,
 
     #[cfg(test)]
     pub remaining_loops: Option<u64>,
@@ -212,6 +214,8 @@ impl Mixer {
             filter_scratch_b: Vec::with_capacity(STEREO_FRAME_SIZE * 4),
             filter_ring: VecDeque::with_capacity(STEREO_FRAME_SIZE * 8),
             crossfade: None,
+            tick_metrics: crate::driver::scheduler::TickBatch::default(),
+            had_not_ready: false,
 
             #[cfg(test)]
             remaining_loops: None,
@@ -649,6 +653,7 @@ impl Mixer {
 
     #[inline]
     pub fn mix_and_build_packet(&mut self, packet: &mut [u8]) -> Result<usize> {
+        self.had_not_ready = false;
         if let Some(cf) = &mut self.crossfade {
             cf.active_this_tick = false;
             cf.not_ready_this_tick = false;
@@ -680,10 +685,15 @@ impl Mixer {
             mix_len = MixType::MixedPcm(0);
         }
 
+        let is_silence = mix_len == MixType::MixedPcm(0);
+        if is_silence && self.had_not_ready {
+            self.tick_metrics.frames_nulled += 1;
+        }
+
         // Explicit "Silence" frame handling: if there is no mixed data, we must send
         // ~5 frames of silence (unless another good audio frame appears) before we
         // stop sending RTP frames.
-        if mix_len == MixType::MixedPcm(0) {
+        if is_silence {
             if self.silence_frames > 0 {
                 self.silence_frames -= 1;
                 let mut rtp = MutableRtpPacket::new(packet).expect(
@@ -746,6 +756,25 @@ impl Mixer {
 
         #[cfg(not(test))]
         let out = self.prep_packet(mix_len, packet);
+
+        match out {
+            Ok(0) => {},
+            Ok(_) => {
+                if is_silence {
+                    self.tick_metrics.frames_silence += 1;
+                } else if matches!(mix_len, MixType::Passthrough(_)) {
+                    self.tick_metrics.frames_passthrough += 1;
+                } else {
+                    self.tick_metrics.frames_mixed += 1;
+                }
+            },
+            Err(ref e) => {
+                self.tick_metrics.frame_errors += 1;
+                if matches!(e, Error::DaveEncrypt) {
+                    self.tick_metrics.dave_encrypt_errors += 1;
+                }
+            },
+        }
 
         // Zero out all planes of the mix buffer if any audio was written.
         if matches!(mix_len, MixType::MixedPcm(a) if a > 0) {
@@ -890,11 +919,10 @@ impl Mixer {
             let now = now.unwrap_or_else(Instant::now);
             if now >= self.keepalive_deadline {
                 self.keepalive_deadline = now + UDP_KEEPALIVE_GAP;
-                conn.udp_tx
-                    .send(&self.keepalive_packet)
-                    .map(|_| ())
-                    .map_err(Error::from)
-                    .or_else(Error::disarm_would_block)?;
+                match conn.udp_tx.send(&self.keepalive_packet) {
+                    Ok(_) => self.tick_metrics.keepalives_sent += 1,
+                    Err(e) => Error::disarm_would_block(Error::from(e))?,
+                }
             }
         }
 
@@ -1127,6 +1155,7 @@ impl Mixer {
             match status {
                 MixStatus::Live => track.step_frame(),
                 MixStatus::NotReady => {
+                    self.had_not_ready = true;
                     if let Some(cf) = &mut self.crossfade {
                         let uuid = self.track_handles[i].uuid();
                         if uuid == cf.out_uuid || uuid == cf.in_uuid {

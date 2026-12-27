@@ -1,6 +1,6 @@
 use super::message::*;
 use crate::{
-    driver::tasks::error::DaveReinitError,
+    driver::{tasks::error::DaveReinitError, DriverTelemetry},
     events::CoreContext,
     model::{
         payload::{Heartbeat, Speaking},
@@ -22,7 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU16,
     sync::{
-        atomic::{AtomicI64, AtomicU16, Ordering},
+        atomic::{AtomicU16, Ordering},
         Arc, RwLock,
     },
     time::Duration,
@@ -49,7 +49,7 @@ pub(crate) struct AuxNetwork {
     last_heartbeat_nonce: Option<u64>,
     last_heartbeat_sent: Option<Instant>,
     missed_heartbeats: u8,
-    ping: Arc<AtomicI64>,
+    telemetry: Arc<DriverTelemetry>,
 
     attempt_idx: usize,
     info: ConnectionInfo,
@@ -71,7 +71,7 @@ impl AuxNetwork {
         heartbeat_interval: f64,
         attempt_idx: usize,
         info: ConnectionInfo,
-        ping: Arc<AtomicI64>,
+        telemetry: Arc<DriverTelemetry>,
         dave_session: Arc<RwLock<Option<davey::DaveSession>>>,
         dave_protocol_version: Arc<AtomicU16>,
         #[cfg(feature = "receive")] ssrc_signalling: Arc<SsrcTracker>,
@@ -92,7 +92,7 @@ impl AuxNetwork {
             last_heartbeat_nonce: None,
             last_heartbeat_sent: None,
             missed_heartbeats: 0,
-            ping,
+            telemetry,
 
             attempt_idx,
             info,
@@ -244,6 +244,9 @@ impl AuxNetwork {
     async fn send_heartbeat(&mut self) -> Result<(), WsError> {
         if !self.dont_send && self.last_heartbeat_nonce.is_some() {
             self.missed_heartbeats = self.missed_heartbeats.saturating_add(1);
+            self.telemetry
+                .missed_heartbeats
+                .fetch_add(1, Ordering::Relaxed);
             warn!(
                 "Voice gateway heartbeat ACK missed ({}/{}).",
                 self.missed_heartbeats, MAX_MISSED_HEARTBEATS
@@ -320,7 +323,7 @@ impl AuxNetwork {
                         if let Some(sent_at) = self.last_heartbeat_sent.take() {
                             let millis =
                                 i64::try_from(sent_at.elapsed().as_millis()).unwrap_or(i64::MAX);
-                            self.ping.store(millis, Ordering::Release);
+                            self.telemetry.ping.store(millis, Ordering::Release);
                         }
                         trace!("Heartbeat ACK received.");
                     } else {
@@ -378,6 +381,9 @@ impl AuxNetwork {
             GatewayEvent::DavePrepareEpoch(ev) if ev.epoch == 1 => {
                 self.dave_protocol_version
                     .store(ev.protocol_version, Ordering::Relaxed);
+                self.telemetry
+                    .dave_version
+                    .store(ev.protocol_version, Ordering::Release);
                 match self.reinit_dave_session().await {
                     Err(DaveReinitError::Ws(e)) => return Err(e),
                     Err(e) => {
@@ -635,6 +641,12 @@ impl AuxNetwork {
             }
             self.dave_protocol_version
                 .store(new_version, Ordering::Release);
+            self.telemetry
+                .dave_version
+                .store(new_version, Ordering::Release);
+            self.telemetry
+                .dave_transitions
+                .fetch_add(1, Ordering::Relaxed);
         }
 
         Ok(success)
