@@ -6,8 +6,8 @@ use super::{Interconnect, TrackContext, WsMessage};
 
 use crate::{
     driver::{
-        crypto::Cipher, tasks::mixer::state::ReadyInput, AudioFilter, Bitrate, Config,
-        CrossfadeSpec, CryptoState,
+        crypto::Cipher, tasks::mixer::state::ReadyInput, AudioFilter, AudioTapHandle, Bitrate,
+        Config, CrossfadeSpec, CryptoState,
     },
     input::{AudioStreamError, Compose},
 };
@@ -36,6 +36,7 @@ pub enum MixerMessage {
 
     SetBitrate(Bitrate),
     SetFilters(Vec<Box<dyn AudioFilter>>),
+    SetTap(Option<AudioTapHandle>),
     SetConfig(Config),
     SetMute(bool),
 

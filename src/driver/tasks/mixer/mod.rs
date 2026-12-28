@@ -20,7 +20,7 @@ use crate::{
     constants::*,
     driver::{
         opus::{Application as CodingMode, Bitrate, Encoder as OpusEncoder, SoftClip},
-        AudioFilter, CryptoMode, FadeCurve, MixMode,
+        AudioFilter, AudioTapHandle, CryptoMode, FadeCurve, MixMode,
     },
     events::EventStore,
     input::{Input, Parsed},
@@ -83,6 +83,7 @@ pub struct Mixer {
     pub interconnect: Interconnect,
     pub mix_rx: Receiver<MixerMessage>,
     pub muted: bool,
+    pub tap: Option<AudioTapHandle>,
     // pub packet: [u8; VOICE_PACKET_MAX],
     pub prevent_events: bool,
     pub silence_frames: u8,
@@ -192,6 +193,7 @@ impl Mixer {
             interconnect,
             mix_rx,
             muted: false,
+            tap: None,
             prevent_events: false,
             silence_frames: 0,
             soft_clip,
@@ -334,6 +336,10 @@ impl Mixer {
                         track.prepare_opus_fallback(&self.thread_pool);
                     }
                 }
+                Ok(())
+            },
+            MixerMessage::SetTap(tap) => {
+                self.tap = tap;
                 Ok(())
             },
             MixerMessage::SetMute(m) => {
@@ -724,6 +730,18 @@ impl Mixer {
             }
         }
 
+        if let Some(tap) = self.tap.as_ref() {
+            if !is_silence {
+                if let MixType::MixedPcm(n) = mix_len {
+                    if n > 0 {
+                        let sample_count = self.config.mix_mode.sample_count_in_frame();
+                        let channels = u16::try_from(self.config.mix_mode.channels()).unwrap_or(2);
+                        tap.on_frame(&self.sample_buffer.samples()[..sample_count], channels);
+                    }
+                }
+            }
+        }
+
         // For the benefit of test cases, send the raw un-RTP'd data.
         #[cfg(test)]
         let out = if let Some(OutputMode::Raw(_)) = &self.config.override_connection {
@@ -1062,7 +1080,8 @@ impl Mixer {
                 last_live_vol = track.volume;
             }
         }
-        let do_passthrough = !self.has_active_filters()
+        let do_passthrough = self.tap.is_none()
+            && !self.has_active_filters()
             && num_live == 1
             && (last_live_vol - 1.0).abs() < f32::EPSILON;
 

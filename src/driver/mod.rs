@@ -22,6 +22,7 @@ pub mod opus;
 mod phase_a_baseline;
 pub mod retry;
 mod scheduler;
+mod tap;
 pub(crate) mod tasks;
 #[cfg(test)]
 pub(crate) mod test_config;
@@ -39,6 +40,7 @@ pub use scheduler::{
     get_default_scheduler, Config as SchedulerConfig, Error as SchedulerError, LiveStatBlock,
     Mode as SchedulerMode, Scheduler, SchedulerMetrics,
 };
+pub use tap::{AudioTap, AudioTapHandle};
 #[cfg(test)]
 pub use test_config::*;
 #[cfg(any(test, feature = "internals"))]
@@ -151,12 +153,13 @@ impl DriverTelemetry {
 ///
 /// When compiled with the `"builtin-queue"` feature, each driver includes a track queue
 /// as a convenience to prevent the additional overhead of per-guild state management.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Driver {
     config: Config,
     self_mute: bool,
     sender: Sender<CoreMessage>,
     telemetry: Arc<DriverTelemetry>,
+    audio_tap: Option<AudioTapHandle>,
     // Making this an Option is an abhorrent hack to coerce the borrow checker
     // into letting us have an &TrackQueue at the same time as an &mut Driver.
     // This is probably preferable to cloning the driver: Arc<...> should be nonzero
@@ -164,6 +167,18 @@ pub struct Driver {
     // use of NonZero.
     #[cfg(feature = "builtin-queue")]
     queue: Option<TrackQueue>,
+}
+
+impl std::fmt::Debug for Driver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Driver")
+            .field("config", &self.config)
+            .field("self_mute", &self.self_mute)
+            .field("telemetry", &self.telemetry)
+            .field("audio_tap", &self.audio_tap.as_ref().map(|_| "AudioTap"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Driver {
@@ -181,6 +196,7 @@ impl Driver {
             self_mute: false,
             sender,
             telemetry,
+            audio_tap: None,
             #[cfg(feature = "builtin-queue")]
             queue: Some(TrackQueue::default()),
         }
@@ -198,7 +214,17 @@ impl Driver {
         self.telemetry.reset_connection();
         self.sender = Self::start_inner(self.config.clone(), self.telemetry.clone());
 
+        if let Some(tap) = self.audio_tap.clone() {
+            drop(self.sender.send(CoreMessage::SetTap(Some(tap))));
+        }
         self.mute(self.self_mute);
+    }
+
+    /// Installs (or clears) a mixed-PCM tap that also keeps the mixer running without a
+    /// Discord voice connection. See [`AudioTap`].
+    pub fn set_audio_tap(&mut self, tap: Option<AudioTapHandle>) {
+        self.audio_tap = tap.clone();
+        self.send(CoreMessage::SetTap(tap));
     }
 
     /// Returns the most recently measured voice gateway heartbeat ping in milliseconds,

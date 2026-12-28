@@ -175,6 +175,9 @@ async fn runner(
             CoreMessage::SetFilters(filters) => {
                 drop(interconnect.mixer.send(MixerMessage::SetFilters(filters)));
             },
+            CoreMessage::SetTap(tap) => {
+                drop(interconnect.mixer.send(MixerMessage::SetTap(tap)));
+            },
             CoreMessage::SetConfig(mut new_config) => {
                 next_config = Some(new_config.clone());
 

@@ -1,7 +1,9 @@
 #![allow(missing_docs)]
 
 use crate::{
-    driver::{connection::error::Error, AudioFilter, Bitrate, Config, CrossfadeSpec},
+    driver::{
+        connection::error::Error, AudioFilter, AudioTapHandle, Bitrate, Config, CrossfadeSpec,
+    },
     events::{context_data::DisconnectReason, EventData},
     tracks::{Track, TrackCommand, TrackHandle},
     ConnectionInfo,
@@ -19,6 +21,7 @@ pub enum CoreMessage {
     SetCrossfadeVolume(f32),
     SetBitrate(Bitrate),
     SetFilters(Vec<Box<dyn AudioFilter>>),
+    SetTap(Option<AudioTapHandle>),
     AddEvent(EventData),
     RemoveGlobalEvents,
     SetConfig(Config),
