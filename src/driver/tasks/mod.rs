@@ -86,6 +86,10 @@ async fn runner(
                 };
 
                 if connection.as_ref().is_none_or(|conn| conn.info != info) {
+                    // Reset live connection telemetry before replacing a previous voice session.
+                    if connection.take().is_some() {
+                        telemetry.reset_connection();
+                    }
                     // Only *actually* reconnect if the conn info changed, or we don't have an
                     // active connection.
                     // This allows the gateway component to keep sending join requests independent
@@ -214,6 +218,7 @@ async fn runner(
                     };
 
                     if full_connect {
+                        telemetry.reset_connection();
                         connection = ConnectionRetryData::reconnect(info, &mut attempt_idx)
                             .attempt(&mut retrying, &interconnect, &config, &telemetry)
                             .await;
@@ -228,6 +233,7 @@ async fn runner(
                 }
             },
             CoreMessage::FullReconnect => {
+                telemetry.reset_connection();
                 if let Some(conn) = connection.take() {
                     telemetry.reconnects.fetch_add(1, Ordering::Relaxed);
                     let info = conn.info.clone();
