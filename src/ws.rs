@@ -38,6 +38,9 @@ impl WsStream {
             url,
             Some(
                 Config::default()
+                    // Voice gateway frames are mostly small; avoid 128 KiB per-connection defaults while still growing dynamically.
+                    .read_buffer_size(8 * 1024)
+                    .write_buffer_size(8 * 1024)
                     .max_message_size(None)
                     .max_frame_size(None),
             ),
