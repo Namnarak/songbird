@@ -60,14 +60,23 @@ fn start_internals(core: Sender<CoreMessage>, config: &Config) -> Interconnect {
 
 #[instrument(skip(rx, tx, telemetry))]
 async fn runner(
-    mut config: Config,
+    config: Config,
     rx: Receiver<CoreMessage>,
     tx: Sender<CoreMessage>,
     telemetry: Arc<DriverTelemetry>,
 ) {
+    let interconnect = start_internals(tx, &config);
+    run_messages(config, rx, interconnect, telemetry, None).await;
+}
+
+async fn run_messages(
+    mut config: Config,
+    rx: Receiver<CoreMessage>,
+    mut interconnect: Interconnect,
+    telemetry: Arc<DriverTelemetry>,
+    mut connection: Option<Connection>,
+) {
     let mut next_config: Option<Config> = None;
-    let mut connection: Option<Connection> = None;
-    let mut interconnect = start_internals(tx, &config);
     let mut retrying = None;
     let mut attempt_idx = 0;
 
