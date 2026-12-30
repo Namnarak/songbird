@@ -17,8 +17,24 @@ use super::*;
 #[inline]
 fn advance_deadline(deadline: &mut Instant) {
     let now = Instant::now();
-    if let Some(wait) = deadline.checked_duration_since(now) {
+    let wait = deadline.checked_duration_since(now);
+    if let Some(wait) = wait {
         std::thread::sleep(wait);
+    }
+    // Diagnostic for audible stutter: how far past its slot this tick is being sent.
+    let late = Instant::now().saturating_duration_since(*deadline);
+    if late >= Duration::from_millis(10) {
+        tracing::warn!(
+            "Mixer tick late by {:?} ({})",
+            late,
+            if wait.is_some() {
+                "woke late"
+            } else {
+                "work overran"
+            },
+        );
+    }
+    if wait.is_some() {
         *deadline += TIMESTEP_LENGTH;
     } else if now.saturating_duration_since(*deadline) > TIMESTEP_LENGTH * 2 {
         // Resume on the original cadence after a missed deadline.
