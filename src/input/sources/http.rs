@@ -190,6 +190,9 @@ enum StreamSeekState {
     Idle,
     Ready(IoResult<u64>),
     Eof(u64),
+    Skipping {
+        target: u64,
+    },
     Pending {
         target: u64,
         fut: Pin<Box<dyn Future<Output = Result<HttpStream, AudioStreamError>> + Send>>,
@@ -258,6 +261,15 @@ impl AsyncSeek for HttpStream {
         let Some(mut req) = self.resume.clone() else {
             return Err(IoErrorKind::Unsupported.into());
         };
+        // MP4 demuxers regularly jump forward between interleaved chunks. Skipping
+        // bytes on the existing connection avoids opening a fresh ranged request
+        // for every chunk boundary (which frequently fails for short-lived CDN tokens).
+        const MAX_SEQUENTIAL_SKIP: u64 = 16 * 1024 * 1024;
+        if target > self.pos && target - self.pos <= MAX_SEQUENTIAL_SKIP {
+            *self.seek.lock() = StreamSeekState::Skipping { target };
+            return Ok(());
+        }
+
         *self.seek.lock() = StreamSeekState::Pending {
             target,
             fut: Box::pin(async move { req.create_stream(Some(target)).await }),
@@ -274,6 +286,34 @@ impl AsyncSeek for HttpStream {
                 self.stream = Box::new(tokio::io::empty());
                 self.pos = total;
                 Poll::Ready(Ok(total))
+            },
+            StreamSeekState::Skipping { target } => {
+                let mut scratch = [0u8; 8192];
+                loop {
+                    if self.pos >= target {
+                        return Poll::Ready(Ok(self.pos));
+                    }
+                    let want = usize::try_from((target - self.pos).min(scratch.len() as u64))
+                        .unwrap_or(scratch.len());
+                    let mut buf = ReadBuf::new(&mut scratch[..want]);
+                    match Pin::new(&mut *self.stream).poll_read(cx, &mut buf) {
+                        Poll::Pending => {
+                            *self.seek.lock() = StreamSeekState::Skipping { target };
+                            return Poll::Pending;
+                        },
+                        Poll::Ready(Ok(())) => {
+                            let filled = buf.filled().len();
+                            if filled == 0 {
+                                return Poll::Ready(Ok(self.pos));
+                            }
+                            self.pos += filled as u64;
+                            if self.pos >= target {
+                                return Poll::Ready(Ok(self.pos));
+                            }
+                        },
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    }
+                }
             },
             StreamSeekState::Pending { target, mut fut } => match fut.as_mut().poll(cx) {
                 Poll::Pending => {
