@@ -9,6 +9,12 @@ pub trait AudioTap: Send + Sync {
     ///
     /// `samples` is interleaved and its length is the frame count times `channels`.
     fn on_frame(&self, samples: &[f32], channels: u16);
+
+    /// Whether a subscriber currently needs frames from this tap. When false,
+    /// the mixer can take its normal zero-copy passthrough path.
+    fn is_active(&self) -> bool {
+        true
+    }
 }
 
 impl<F> AudioTap for F

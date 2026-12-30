@@ -493,7 +493,10 @@ impl Live {
             if self.to_cull[i]
                 || (self.tasks[i].tracks.is_empty() && self.tasks[i].silence_frames == 0)
                 || !(self.tasks[i].conn_active.is_some()
-                    || self.tasks[i].tap.is_some()
+                    || self.tasks[i]
+                        .tap
+                        .as_ref()
+                        .is_some_and(|tap| tap.is_active())
                     || force_conn)
             {
                 self.stats.remove_mixer();

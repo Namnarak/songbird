@@ -730,8 +730,8 @@ impl Mixer {
             }
         }
 
-        if let Some(tap) = self.tap.as_ref() {
-            if !is_silence {
+        if self.tap_active() && !is_silence {
+            if let Some(tap) = self.tap.as_ref() {
                 if let MixType::MixedPcm(n) = mix_len {
                     if n > 0 {
                         let sample_count = self.config.mix_mode.sample_count_in_frame();
@@ -1053,6 +1053,11 @@ impl Mixer {
     }
 
     #[inline]
+    fn tap_active(&self) -> bool {
+        self.tap.as_ref().is_some_and(|tap| tap.is_active())
+    }
+
+    #[inline]
     fn mix_tracks(&mut self, packet: &mut [u8]) -> MixType {
         // Get a slice of bytes to write in data for Opus packet passthrough.
         let mut rtp = MutableRtpPacket::new(packet).expect(
@@ -1080,7 +1085,7 @@ impl Mixer {
                 last_live_vol = track.volume;
             }
         }
-        let do_passthrough = self.tap.is_none()
+        let do_passthrough = !self.tap_active()
             && !self.has_active_filters()
             && num_live == 1
             && (last_live_vol - 1.0).abs() < f32::EPSILON;
@@ -1740,5 +1745,96 @@ mod filter_tests {
             "outgoing track must finish crossfade"
         );
         drop(in_handle);
+    }
+}
+
+#[cfg(test)]
+mod tap_tests {
+    use super::*;
+    use crate::constants::test_data::FILE_DCA_TARGET;
+    use crate::driver::{AudioTap, Driver};
+    use crate::input::File;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct ToggleTap {
+        active: Arc<AtomicBool>,
+        frames: Arc<AtomicUsize>,
+    }
+
+    impl AudioTap for ToggleTap {
+        fn on_frame(&self, _samples: &[f32], _channels: u16) {
+            self.frames.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn is_active(&self) -> bool {
+            self.active.load(Ordering::Acquire)
+        }
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn inactive_tap_keeps_opus_passthrough() {
+        let (t_handle, config) = Config::test_cfg(true);
+        let mut driver = Driver::new(config);
+        let active = Arc::new(AtomicBool::new(false));
+        let frames = Arc::new(AtomicUsize::new(0));
+        driver.set_audio_tap(Some(Arc::new(ToggleTap {
+            active: Arc::clone(&active),
+            frames: Arc::clone(&frames),
+        })));
+
+        let track = driver.play_input(File::new(FILE_DCA_TARGET).into());
+        t_handle.ready_track(&track, None).await;
+        t_handle.tick(1);
+        let pkt = t_handle.recv_async().await;
+        assert!(
+            pkt.raw().unwrap().is_passthrough(),
+            "inactive tap must leave upstream Opus passthrough untouched"
+        );
+        assert_eq!(frames.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn active_tap_mixes_and_receives_frames_then_resumes_passthrough() {
+        let (t_handle, config) = Config::test_cfg(true);
+        let mut driver = Driver::new(config);
+        let active = Arc::new(AtomicBool::new(true));
+        let frames = Arc::new(AtomicUsize::new(0));
+        driver.set_audio_tap(Some(Arc::new(ToggleTap {
+            active: Arc::clone(&active),
+            frames: Arc::clone(&frames),
+        })));
+
+        let track = driver.play_input(File::new(FILE_DCA_TARGET).into());
+        t_handle.ready_track(&track, None).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        t_handle.tick(1);
+        let pkt = t_handle.recv_async().await;
+        assert!(
+            pkt.raw().unwrap().is_mixed_with_nonzero_signal(),
+            "active tap must force the mixed PCM path"
+        );
+        assert!(
+            frames.load(Ordering::Acquire) >= 1,
+            "tap received a mixed frame"
+        );
+
+        active.store(false, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut saw_passthrough = false;
+        for _ in 0..8 {
+            t_handle.tick(1);
+            let pkt = t_handle.recv_async().await;
+            if pkt.raw().unwrap().is_passthrough() {
+                saw_passthrough = true;
+                break;
+            }
+        }
+        assert!(
+            saw_passthrough,
+            "deactivating the tap must restore Opus passthrough"
+        );
     }
 }
