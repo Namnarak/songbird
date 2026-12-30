@@ -1,3 +1,5 @@
+mod dave_epoch;
+
 use super::message::*;
 use crate::{
     driver::{tasks::error::DaveReinitError, DriverTelemetry},
@@ -575,19 +577,12 @@ impl AuxNetwork {
             let user_id = self.info.user_id.0.into();
             let channel_id = self.info.channel_id.0.into();
 
-            let key_package =
-                if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
-                    dave_session.reinit(dave_protocol_version, user_id, channel_id, None)?;
-                    dave_session.create_key_package()?
-                } else {
-                    let mut dave_session =
-                        davey::DaveSession::new(dave_protocol_version, user_id, channel_id, None)?;
-                    let key_package = dave_session.create_key_package()?;
-
-                    *self.dave_session.write().unwrap() = Some(dave_session);
-
-                    key_package
-                };
+            let key_package = dave_epoch::key_package(
+                &self.dave_session,
+                dave_protocol_version,
+                user_id,
+                channel_id,
+            )?;
 
             self.ws_client
                 .send_binary(&GatewayEvent::DaveMlsKeyPackage(DaveMlsKeyPackage {
