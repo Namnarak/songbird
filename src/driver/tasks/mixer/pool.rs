@@ -1,3 +1,6 @@
+mod source_jobs;
+
+use self::source_jobs::SourceJobs;
 use super::{
     frame_stream::FrameStream,
     state::{DecodeState, ReadyInput},
@@ -10,12 +13,9 @@ use crate::{
     Config,
 };
 use flume::Sender;
-use parking_lot::Mutex;
 use rusty_pool::ThreadPool;
 use std::{
-    cmp::Ordering,
-    collections::BinaryHeap,
-    fmt,
+    fmt, io,
     result::Result as StdResult,
     sync::Arc,
     time::{Duration, Instant},
@@ -35,33 +35,10 @@ pub struct SeekParams {
     pub initial_passthrough: bool,
 }
 
-struct SourceJob {
-    deadline: Instant,
-    run: Box<dyn FnOnce() + Send>,
-}
-
-impl PartialEq for SourceJob {
-    fn eq(&self, other: &Self) -> bool {
-        self.deadline == other.deadline
-    }
-}
-impl Eq for SourceJob {}
-impl PartialOrd for SourceJob {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for SourceJob {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.deadline.cmp(&self.deadline)
-    }
-}
-
 #[derive(Clone)]
 pub struct BlockyTaskPool {
-    pool: ThreadPool,
     cpu_pool: ThreadPool,
-    source_jobs: Arc<Mutex<BinaryHeap<SourceJob>>>,
+    source_jobs: Arc<SourceJobs>,
     handle: Handle,
 }
 
@@ -74,23 +51,18 @@ impl fmt::Debug for BlockyTaskPool {
 impl BlockyTaskPool {
     #[cfg(test)]
     pub fn new(handle: Handle) -> Self {
-        let pool = ThreadPool::new(0, 64, Duration::from_secs(5));
-        Self {
-            cpu_pool: pool.clone(),
-            source_jobs: Arc::default(),
-            pool,
-            handle,
-        }
+        Self::with_limits(handle, 64, 64)
     }
 
     pub(crate) fn shared(handle: Handle) -> Self {
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        // Keep CPU-heavy source work near hardware concurrency, with a second worker even
-        // on a single-core host so a waiting source cannot occupy the only worker.
+        Self::with_limits(handle, cores.max(2), cores)
+    }
+
+    fn with_limits(handle: Handle, source_workers: usize, cpu_workers: usize) -> Self {
         Self {
-            pool: ThreadPool::new(0, cores.max(2), Duration::from_secs(5)),
-            cpu_pool: ThreadPool::new(0, cores, Duration::from_secs(5)),
-            source_jobs: Arc::default(),
+            cpu_pool: ThreadPool::new(0, cpu_workers, Duration::from_secs(5)),
+            source_jobs: SourceJobs::new(source_workers),
             handle,
         }
     }
@@ -104,18 +76,12 @@ impl BlockyTaskPool {
         self.cpu_pool.execute(job);
     }
 
-    pub(crate) fn execute_source(&self, deadline: Instant, job: impl FnOnce() + Send + 'static) {
-        self.source_jobs.lock().push(SourceJob {
-            deadline,
-            run: Box::new(job),
-        });
-        let jobs = Arc::clone(&self.source_jobs);
-        self.pool.execute(move || {
-            let job = jobs.lock().pop();
-            if let Some(job) = job {
-                (job.run)();
-            }
-        });
+    pub(crate) fn execute_source(
+        &self,
+        deadline: Instant,
+        job: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        self.source_jobs.enqueue(deadline, job)
     }
 
     fn execute_input(
@@ -123,16 +89,21 @@ impl BlockyTaskPool {
         callback: Sender<MixerInputResultMessage>,
         job: impl FnOnce() + Send + 'static,
     ) {
-        self.execute_source(Instant::now(), move || {
+        let overflow = callback.clone();
+        if !self.execute_source(Instant::now(), move || {
             if !callback.is_disconnected() {
                 crate::input::with_read_cancellation(move || callback.is_disconnected(), job);
             }
-        });
+        }) {
+            let error =
+                AudioStreamError::Fail(Box::new(io::Error::other("audio source queue is full")));
+            drop(overflow.try_send(MixerInputResultMessage::CreateErr(error.into())));
+        }
     }
 
     #[cfg(test)]
     pub fn execute_job<F: FnOnce() + Send + 'static>(&self, job: F) {
-        self.pool.execute(job);
+        assert!(self.execute_source(Instant::now(), job));
     }
 
     pub fn preload_parsed(
@@ -410,15 +381,58 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
 
+    #[tokio::test]
+    async fn healthy_source_progresses_while_all_regular_workers_wait_for_media() {
+        use crate::input::{AsyncAdapterStream, AsyncReadOnlySource};
+        use std::io::Read;
+
+        let pool = BlockyTaskPool::with_limits(Handle::current(), 2, 1);
+        let (started, ready) = flume::bounded(2);
+        let mut writers = Vec::new();
+        for _ in 0..2 {
+            let (reader, writer) = tokio::io::duplex(8);
+            writers.push(writer);
+            let mut source = AsyncAdapterStream::new(Box::new(AsyncReadOnlySource::new(reader)), 8);
+            let started = started.clone();
+            pool.execute_source(Instant::now(), move || {
+                started.send(()).unwrap();
+                let _ = source.read(&mut [0; 1]);
+            });
+        }
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(1), ready.recv_async())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        let (sent, received) = flume::bounded(1);
+        pool.execute_source(Instant::now(), move || sent.send(()).unwrap());
+        let result = tokio::time::timeout(Duration::from_millis(500), received.recv_async()).await;
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "healthy work waited for unrelated async reads"
+        );
+
+        let (reader, writer) = tokio::io::duplex(8);
+        writers.push(writer);
+        let mut source = AsyncAdapterStream::new(Box::new(AsyncReadOnlySource::new(reader)), 8);
+        let (sent, received) = flume::bounded(1);
+        assert!(pool.execute_source(Instant::now(), move || {
+            sent.send(source.read(&mut [0; 1])).unwrap();
+        }));
+        let result = tokio::time::timeout(Duration::from_secs(1), received.recv_async()).await;
+        drop(writers);
+        assert_eq!(
+            result.unwrap().unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
     #[test]
     fn refills_with_earlier_deadlines_run_first() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let pool = BlockyTaskPool {
-            pool: ThreadPool::new(0, 1, Duration::from_secs(5)),
-            cpu_pool: ThreadPool::new(0, 1, Duration::from_secs(5)),
-            source_jobs: Arc::default(),
-            handle: runtime.handle().clone(),
-        };
+        let pool = BlockyTaskPool::with_limits(runtime.handle().clone(), 1, 1);
         let gate = Arc::new(Barrier::new(2));
         let worker = Arc::clone(&gate);
         pool.execute_job(move || {

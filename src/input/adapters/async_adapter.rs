@@ -1,3 +1,4 @@
+use super::read_wait::with_wait_slot;
 use crate::input::AudioStreamError;
 use async_trait::async_trait;
 use flume::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
@@ -263,27 +264,33 @@ impl AsyncAdapterStream {
         loop {
             check_read_cancelled()?;
             let msg = if op.will_block() {
-                let start = Instant::now();
-                loop {
-                    let remaining = timeout.saturating_sub(start.elapsed());
-                    let wait = if cancellation_enabled {
-                        remaining.min(Duration::from_millis(25))
-                    } else {
-                        remaining
-                    };
-                    match self.resp_rx.recv_timeout(wait) {
-                        Ok(m) => break Some(m),
-                        Err(RecvTimeoutError::Disconnected) => break None,
-                        Err(RecvTimeoutError::Timeout) => {
-                            check_read_cancelled()?;
-                            if start.elapsed() >= timeout {
-                                return Err(IoError::new(
-                                    IoErrorKind::TimedOut,
-                                    "async media source timed out waiting for data",
-                                ));
+                match self.resp_rx.try_recv() {
+                    Ok(msg) => Some(msg),
+                    Err(TryRecvError::Disconnected) => None,
+                    Err(TryRecvError::Empty) => with_wait_slot(timeout, |timeout| {
+                        let start = Instant::now();
+                        loop {
+                            let remaining = timeout.saturating_sub(start.elapsed());
+                            let wait = if cancellation_enabled {
+                                remaining.min(Duration::from_millis(25))
+                            } else {
+                                remaining
+                            };
+                            match self.resp_rx.recv_timeout(wait) {
+                                Ok(msg) => break Ok(Some(msg)),
+                                Err(RecvTimeoutError::Disconnected) => break Ok(None),
+                                Err(RecvTimeoutError::Timeout) => {
+                                    check_read_cancelled()?;
+                                    if start.elapsed() >= timeout {
+                                        break Err(IoError::new(
+                                            IoErrorKind::TimedOut,
+                                            "async media source timed out waiting for data",
+                                        ));
+                                    }
+                                },
                             }
-                        },
-                    }
+                        }
+                    })?,
                 }
             } else {
                 self.resp_rx.try_recv().ok()

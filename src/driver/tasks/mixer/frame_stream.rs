@@ -228,7 +228,7 @@ impl SharedFrameState {
         };
         let shared = Arc::clone(self);
         let refill_pool = pool.clone();
-        pool.execute_source(deadline, move || {
+        let admitted = pool.execute_source(deadline, move || {
             let batch_gen = shared.queue.lock().generation;
             let mut guard = RefillGuard {
                 shared: Arc::clone(&shared),
@@ -349,6 +349,10 @@ impl SharedFrameState {
                 shared.schedule_refill(&refill_pool);
             }
         });
+        if !admitted {
+            self.queue.lock().filling = false;
+            self.refilling.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -2083,7 +2087,7 @@ mod tests {
         for _ in 0..64 {
             let e = Arc::clone(&enter);
             let r = Arc::clone(&release);
-            pool.execute_job(move || {
+            pool.execute_cpu(move || {
                 e.wait();
                 r.wait();
             });
