@@ -39,7 +39,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("empty epoch initialization did not release its write lock");
         worker.join().unwrap();
-        assert!(!result.unwrap().is_empty());
+        assert_ne!(result.unwrap(), [] as [u8; 0]);
         assert!(populated);
     }
 }

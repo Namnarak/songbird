@@ -163,7 +163,7 @@ async fn phase1_leave_discards_a_pending_connection_retry() {
     assert!(
         matches!(
             outcome,
-            Ok(Err(_)) | Ok(Ok(Err(ConnectionError::AttemptDiscarded))),
+            Ok(Err(_) | Ok(Err(ConnectionError::AttemptDiscarded))),
         ),
         "pending retry survived leave: {outcome:?}"
     );
