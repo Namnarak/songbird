@@ -23,7 +23,7 @@ use tokio_tungstenite::{
 use tokio_websockets::{
     CloseCode, Error as TwsError, Limits, MaybeTlsStream, Message, WebSocketStream,
 };
-use tracing::{debug, instrument};
+use tracing::debug;
 use url::Url;
 
 pub struct WsStream(WebSocketStream<MaybeTlsStream<TcpStream>>);
@@ -31,11 +31,11 @@ pub struct WsStream(WebSocketStream<MaybeTlsStream<TcpStream>>);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl WsStream {
-    #[instrument]
-    pub(crate) async fn connect(url: Url) -> Result<Self> {
+    pub(crate) async fn connect(url: &Url, tcp: TcpStream) -> Result<Self> {
         #[cfg(feature = "tungstenite")]
-        let (stream, _) = tokio_tungstenite::connect_async_with_config::<Url>(
-            url,
+        let (stream, _) = tokio_tungstenite::client_async_tls_with_config(
+            url.as_str(),
+            tcp,
             Some(
                 Config::default()
                     // Voice gateway frames are mostly small; avoid 128 KiB per-connection defaults while still growing dynamically.
@@ -44,16 +44,28 @@ impl WsStream {
                     .max_message_size(None)
                     .max_frame_size(None),
             ),
-            true,
+            None,
         )
         .await?;
         #[cfg(feature = "tws")]
-        let (stream, _) = tokio_websockets::ClientBuilder::new()
-            .limits(Limits::unlimited())
-            .uri(url.as_str())
-            .unwrap() // Any valid URL is a valid URI.
-            .connect()
-            .await?;
+        let (stream, _) = {
+            let host = url
+                .host_str()
+                .ok_or(TwsError::CannotResolveHost)?
+                .trim_matches(['[', ']']);
+            let connector = match url.scheme() {
+                "wss" => tokio_websockets::Connector::new()?,
+                "ws" => tokio_websockets::Connector::Plain,
+                _ => return Err(TwsError::UnsupportedScheme.into()),
+            };
+            let tls = connector.wrap(host, tcp).await?;
+            tokio_websockets::ClientBuilder::new()
+                .limits(Limits::unlimited())
+                .uri(url.as_str())
+                .map_err(|_| TwsError::NoUriConfigured)?
+                .connect_on(tls)
+                .await?
+        };
 
         Ok(Self(stream))
     }

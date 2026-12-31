@@ -23,11 +23,26 @@ use derivative::Derivative;
 use std::num::NonZeroU8;
 use std::time::Duration;
 
+/// Checks each voice connection before any packets reach the destination.
+#[cfg(feature = "driver")]
+pub trait VoiceEgressPolicy: Send + Sync {
+    /// Validate the WebSocket URL before DNS resolution.
+    fn check_gateway(&self, url: &url::Url) -> std::io::Result<()>;
+    /// Validate each candidate address before connecting.
+    fn check_gateway_address(&self, url: &url::Url, ip: std::net::IpAddr) -> std::io::Result<()>;
+    /// Validate the discovery and media destination advertised by this gateway.
+    fn check_udp(&self, url: &url::Url, addr: std::net::SocketAddr) -> std::io::Result<()>;
+}
+
 /// Configuration for drivers and calls.
 #[derive(Clone, Derivative)]
 #[derivative(Debug)]
 #[non_exhaustive]
 pub struct Config {
+    #[cfg(feature = "driver")]
+    #[derivative(Debug = "ignore")]
+    pub(crate) voice_egress: Option<std::sync::Arc<dyn VoiceEgressPolicy>>,
+
     #[cfg(feature = "driver")]
     /// Selected tagging mode for voice packet encryption.
     ///
@@ -216,6 +231,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             #[cfg(feature = "driver")]
+            voice_egress: None,
+            #[cfg(feature = "driver")]
             crypto_mode: CryptoMode::Aes256Gcm,
             #[cfg(all(feature = "driver", feature = "receive"))]
             decode_mode: DecodeMode::Decrypt,
@@ -261,6 +278,13 @@ impl Default for Config {
 
 #[cfg(feature = "driver")]
 impl Config {
+    /// Restrict gateway and UDP connections, including reconnects.
+    #[must_use]
+    pub fn voice_egress(mut self, policy: std::sync::Arc<dyn VoiceEgressPolicy>) -> Self {
+        self.voice_egress = Some(policy);
+        self
+    }
+
     /// Sets this `Config`'s chosen cryptographic tagging scheme.
     #[must_use]
     pub fn crypto_mode(mut self, crypto_mode: CryptoMode) -> Self {

@@ -1,7 +1,10 @@
+mod egress;
+
 use crate::input::{
     AsyncAdapterStream, AsyncMediaSource, AudioStream, AudioStreamError, Compose, Input,
 };
 use async_trait::async_trait;
+pub use egress::HttpEgressPolicy;
 use futures::TryStreamExt;
 use parking_lot::Mutex;
 use pin_project::pin_project;
@@ -16,6 +19,7 @@ use std::{
     future::Future,
     io::{Error as IoError, ErrorKind as IoErrorKind, Result as IoResult, SeekFrom},
     pin::Pin,
+    sync::Arc,
     task::{ready, Context, Poll},
     time::Duration,
 };
@@ -25,17 +29,21 @@ use tokio_util::io::StreamReader;
 
 /// Shared HTTP client wrapper for [`HttpRequest`].
 #[derive(Clone, Debug, Default)]
-pub struct HttpClient(Client);
+pub struct HttpClient(Client, Option<Arc<egress::Routes>>);
 
 impl HttpClient {
     /// Builds a shared HTTP client using `timeout` for connect and a bounded read idle timeout.
     pub fn with_timeout(timeout: Duration) -> Result<Self, AudioStreamError> {
+        Self::builder(timeout)
+            .build()
+            .map(|client| Self(client, None))
+            .map_err(|e| AudioStreamError::Fail(Box::new(e)))
+    }
+
+    fn builder(timeout: Duration) -> reqwest::ClientBuilder {
         Client::builder()
             .connect_timeout(timeout)
             .read_timeout(timeout.max(Duration::from_secs(15)))
-            .build()
-            .map(Self)
-            .map_err(|e| AudioStreamError::Fail(Box::new(e)))
     }
 }
 
@@ -54,6 +62,7 @@ pub struct HttpRequest {
     /// `range: bytes=0-1023` instead of the simpler `range: bytes=0-` (such as
     /// Youtube).
     pub content_length: Option<u64>,
+    routes: Option<Arc<egress::Routes>>,
 }
 
 impl HttpRequest {
@@ -71,6 +80,7 @@ impl HttpRequest {
             request,
             headers,
             content_length: None,
+            routes: None,
         }
     }
 
@@ -91,11 +101,23 @@ impl HttpRequest {
                 map.insert(k, v);
             }
         }
-        Self::new_with_headers(client.0.clone(), request, map)
+        let mut request = Self::new_with_headers(client.0.clone(), request, map);
+        request.routes.clone_from(&client.1);
+        request
     }
 
     async fn create_stream(&mut self, offset: Option<u64>) -> Result<HttpStream, AudioStreamError> {
-        let mut resp = self.client.get(&self.request).headers(self.headers.clone());
+        let mut resp = if let Some(routes) = &self.routes {
+            let url = reqwest::Url::parse(&self.request)
+                .map_err(|err| AudioStreamError::Fail(Box::new(err)))?;
+            routes
+                .select(&url)
+                .map_err(|err| AudioStreamError::Fail(Box::new(err)))?
+                .get(url)
+        } else {
+            self.client.get(&self.request)
+        }
+        .headers(self.headers.clone());
 
         match (offset, self.content_length) {
             (Some(offset), None) => {
@@ -110,10 +132,14 @@ impl HttpRequest {
             _ => {},
         }
 
-        let resp = resp
-            .send()
-            .await
-            .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
+        let resp = resp.send().await.map_err(|e| {
+            let err = if self.routes.is_some() {
+                e.without_url()
+            } else {
+                e
+            };
+            AudioStreamError::Fail(Box::new(err))
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -167,7 +193,8 @@ impl HttpRequest {
             let resume = accepts_ranges.then(|| self.clone());
 
             let stream = Box::new(StreamReader::new(
-                resp.bytes_stream().map_err(IoError::other),
+                resp.bytes_stream()
+                    .map_err(|err| IoError::other(err.without_url())),
             ));
 
             Ok(HttpStream {

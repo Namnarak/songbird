@@ -202,12 +202,9 @@ impl<'a> YoutubeDl<'a> {
                 req.create()
             },
             _ => {
-                let mut req = HttpRequest {
-                    client: self.client.clone(),
-                    request: result.url.clone(),
-                    headers,
-                    content_length: result.filesize,
-                };
+                let mut req =
+                    HttpRequest::new_with_headers(self.client.clone(), result.url.clone(), headers);
+                req.content_length = result.filesize;
                 req.create_async().await
             },
         }

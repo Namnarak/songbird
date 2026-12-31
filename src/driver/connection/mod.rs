@@ -30,7 +30,12 @@ use std::sync::{
     Arc, RwLock,
 };
 use std::{net::IpAddr, num::NonZeroU16, str::FromStr};
-use tokio::{net::UdpSocket, spawn, task::AbortHandle, time::timeout};
+use tokio::{
+    net::{lookup_host, TcpStream, UdpSocket},
+    spawn,
+    task::AbortHandle,
+    time::timeout,
+};
 use tracing::{debug, info, instrument};
 use url::Url;
 
@@ -69,7 +74,7 @@ impl Connection {
     ) -> Result<Connection> {
         let url = generate_url(&info.endpoint)?;
 
-        let mut client = WsStream::connect(url).await?;
+        let mut client = connect_gateway(&url, config).await?;
         let (ws_msg_tx, ws_msg_rx) = flume::unbounded();
 
         let mut hello = None;
@@ -125,6 +130,9 @@ impl Connection {
             config.crypto_mode, chosen_crypto, ready.modes
         );
 
+        if let Some(policy) = &config.voice_egress {
+            policy.check_udp(&url, (ready.ip, ready.port).into())?;
+        }
         let udp = UdpSocket::bind("0.0.0.0:0").await?;
 
         // Optimisation for non-receive case: set rx buffer size to zero.
@@ -299,19 +307,19 @@ impl Connection {
     #[instrument(skip(self))]
     pub async fn reconnect(&mut self, config: &Config) -> Result<()> {
         if let Some(t) = config.driver_timeout {
-            timeout(t.into(), self.reconnect_inner()).await?
+            timeout(t.into(), self.reconnect_inner(config)).await?
         } else {
-            self.reconnect_inner().await
+            self.reconnect_inner(config).await
         }
     }
 
     #[instrument(skip(self))]
-    pub async fn reconnect_inner(&mut self) -> Result<()> {
+    async fn reconnect_inner(&mut self, config: &Config) -> Result<()> {
         let url = generate_url(&self.info.endpoint)?;
 
         // Thread may have died, we want to send to prompt a clean exit
         // (if at all possible) and then proceed as normal.
-        let mut client = WsStream::connect(url).await?;
+        let mut client = connect_gateway(&url, config).await?;
 
         client
             .send_json(&GatewayEvent::from(Resume {
@@ -365,6 +373,28 @@ impl Drop for Connection {
         self.ws_task.abort();
         info!("Disconnected");
     }
+}
+
+async fn connect_gateway(url: &Url, config: &Config) -> Result<WsStream> {
+    let policy = config.voice_egress.as_deref();
+    if let Some(policy) = policy {
+        policy.check_gateway(url)?;
+    }
+    let port = url.port_or_known_default().ok_or(Error::EndpointUrl)?;
+    let host = url
+        .host_str()
+        .ok_or(Error::EndpointUrl)?
+        .trim_matches(['[', ']']);
+    let addresses: Vec<_> = lookup_host((host, port)).await?.collect();
+    if let Some(policy) = policy {
+        for address in &addresses {
+            policy.check_gateway_address(url, address.ip())?;
+        }
+    }
+    // Dial these exact addresses so TLS cannot trigger a second lookup.
+    let tcp = TcpStream::connect(addresses.as_slice()).await?;
+    tcp.set_nodelay(true)?;
+    Ok(WsStream::connect(url, tcp).await?)
 }
 
 fn generate_url(endpoint: &str) -> Result<Url> {

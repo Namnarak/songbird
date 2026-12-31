@@ -128,5 +128,7 @@ pub use crate::{handler::*, manager::*};
 pub use crate::serenity::*;
 
 pub use config::Config;
+#[cfg(feature = "driver")]
+pub use config::VoiceEgressPolicy;
 pub use float_duration::FloatDuration;
 pub use info::ConnectionInfo;
