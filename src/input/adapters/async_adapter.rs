@@ -63,7 +63,40 @@ struct AsyncAdapterSink {
     notify_rx: Arc<Notify>,
 }
 
+/// Upstream CDNs drop connections now and then; one failed reconnect must not end the track.
+const RESUME_ATTEMPTS: u32 = 3;
+const RESUME_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Error text without the request URL, which carries signed access tokens.
+fn redact(error: &impl std::fmt::Debug) -> String {
+    let text = format!("{error:?}");
+    match text.find("url:").or_else(|| text.find("http")) {
+        Some(end) => format!("{}<url>", &text[..end]),
+        None => text,
+    }
+}
+
 impl AsyncAdapterSink {
+    async fn resume(&mut self, offset: u64) -> bool {
+        for attempt in 1..=RESUME_ATTEMPTS {
+            match self.stream.try_resume(offset).await {
+                Ok(stream) => {
+                    self.stream = stream;
+                    return true;
+                },
+                Err(AudioStreamError::Unsupported) => return false,
+                Err(e) => {
+                    tracing::warn!(
+                        "audio source resume {attempt}/{RESUME_ATTEMPTS} at byte {offset} failed: {}",
+                        redact(&e),
+                    );
+                    tokio::time::sleep(RESUME_BACKOFF * attempt).await;
+                },
+            }
+        }
+        false
+    }
+
     async fn launch(mut self) {
         let mut inner_buf = vec![0u8; 32 * 1024].into_boxed_slice();
         let mut read_region = 0..0;
@@ -72,6 +105,8 @@ impl AsyncAdapterSink {
         let mut pause_buf_moves = false;
         let mut seek_res = None;
         let mut seen_bytes = 0;
+        // Offset of the last short-EOF reconnect, so a source that is truly over cannot loop.
+        let mut resumed_eof_at = None;
 
         loop {
             // if read_region is empty, refill from src.
@@ -95,22 +130,38 @@ impl AsyncAdapterSink {
                         res = self.stream.read(&mut inner_buf) => Some(res),
                     };
 
-                    if let Some(res) = read_res {
-                        if let Ok(n) = res {
+                    match read_res {
+                        Some(Ok(0)) => {
+                            let len = self.stream.byte_len().await;
+                            if len.is_some_and(|len| seen_bytes < len)
+                                && resumed_eof_at != Some(seen_bytes)
+                            {
+                                resumed_eof_at = Some(seen_bytes);
+                                tracing::warn!(
+                                    "audio source closed early at byte {seen_bytes} of {len:?}"
+                                );
+                                if self.resume(seen_bytes).await {
+                                    continue;
+                                }
+                            }
+                            drop(self.resp_tx.send_async(AdapterResponse::ReadZero).await);
+                            hit_end = true;
+                        },
+                        Some(Ok(n)) => {
                             read_region = 0..n;
-                            if n == 0 {
-                                drop(self.resp_tx.send_async(AdapterResponse::ReadZero).await);
-                                hit_end = true;
-                            }
                             seen_bytes += n as u64;
-                        } else {
-                            match self.stream.try_resume(seen_bytes).await {
-                                Ok(s) => {
-                                    self.stream = s;
-                                },
-                                Err(_e) => break,
+                        },
+                        Some(Err(e)) => {
+                            tracing::warn!(
+                                "audio source read failed at byte {seen_bytes}: {}",
+                                redact(&e),
+                            );
+                            if !self.resume(seen_bytes).await {
+                                tracing::warn!("audio source lost; the track ends here");
+                                break;
                             }
-                        }
+                        },
+                        None => {},
                     }
                 }
 
@@ -578,5 +629,102 @@ mod tests {
             .err()
             .expect("stalled async source must return TimedOut");
         assert_eq!(err.kind(), IoErrorKind::TimedOut);
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::ReadBuf;
+
+    const DATA: &[u8] = b"0123456789";
+
+    /// Serves half of `DATA`, then breaks (with an error or a short EOF).
+    struct Flaky {
+        pos: usize,
+        end: usize,
+        error: bool,
+        failed_resumes: usize,
+    }
+
+    impl AsyncRead for Flaky {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<IoResult<()>> {
+            if self.pos >= self.end && self.end < DATA.len() && self.error {
+                return Poll::Ready(Err(IoErrorKind::ConnectionReset.into()));
+            }
+            let (from, to) = (self.pos, self.end);
+            buf.put_slice(&DATA[from..to]);
+            self.pos = to;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncSeek for Flaky {
+        fn start_seek(self: Pin<&mut Self>, _: SeekFrom) -> IoResult<()> {
+            Err(IoErrorKind::Unsupported.into())
+        }
+        fn poll_complete(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<IoResult<u64>> {
+            Poll::Ready(Ok(self.pos as u64))
+        }
+    }
+
+    #[async_trait]
+    impl AsyncMediaSource for Flaky {
+        fn is_seekable(&self) -> bool {
+            false
+        }
+        async fn byte_len(&self) -> Option<u64> {
+            Some(DATA.len() as u64)
+        }
+        async fn try_resume(
+            &mut self,
+            offset: u64,
+        ) -> Result<Box<dyn AsyncMediaSource>, AudioStreamError> {
+            if self.failed_resumes > 0 {
+                self.failed_resumes -= 1;
+                return Err(AudioStreamError::Fail("transient".into()));
+            }
+            Ok(Box::new(Flaky {
+                pos: offset as usize,
+                end: DATA.len(),
+                error: false,
+                failed_resumes: 0,
+            }))
+        }
+    }
+
+    async fn read_all(error: bool, failed_resumes: usize) -> Vec<u8> {
+        let source = Flaky {
+            pos: 0,
+            end: 5,
+            error,
+            failed_resumes,
+        };
+        let mut adapter = AsyncAdapterStream::new(Box::new(source), 64);
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            let _ = adapter.read_to_end(&mut out);
+            out
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn read_error_survives_a_failed_resume() {
+        assert_eq!(read_all(true, 2).await, DATA);
+    }
+
+    #[tokio::test]
+    async fn short_eof_resumes_instead_of_ending_the_track() {
+        assert_eq!(read_all(false, 0).await, DATA);
     }
 }
