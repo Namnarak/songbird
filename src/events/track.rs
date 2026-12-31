@@ -32,4 +32,6 @@ pub enum TrackEvent {
     Playable,
     /// The attached track has encountered a runtime or initialisation error.
     Error,
+    /// The incoming track has contributed to its first committed crossfade frame.
+    CrossfadeStart,
 }

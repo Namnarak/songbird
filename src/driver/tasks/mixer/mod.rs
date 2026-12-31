@@ -58,6 +58,7 @@ struct ActiveCrossfade {
     master_volume: f32,
     active_this_tick: bool,
     not_ready_this_tick: bool,
+    announced: bool,
 }
 use symphonia_core::{
     audio::{AudioBuffer, AudioBufferRef, Layout, SampleBuffer, Signal, SignalSpec},
@@ -313,6 +314,7 @@ impl Mixer {
                     master_volume: spec.master_volume,
                     active_this_tick: false,
                     not_ready_this_tick: false,
+                    announced: false,
                 });
                 self.add_track(*in_ctx)
             },
@@ -666,7 +668,7 @@ impl Mixer {
             cf.active_this_tick = false;
             cf.not_ready_this_tick = false;
         }
-        self.apply_crossfade_volumes();
+        let overlap = self.apply_crossfade_volumes();
         if !self.config.async_frame_buffering {
             self.advance_crossfade_clock();
         }
@@ -685,6 +687,23 @@ impl Mixer {
             }
             out
         };
+        if let Some((outgoing, incoming)) = overlap {
+            if self.tracks[outgoing].frames_this_tick > 0
+                && self.tracks[incoming].frames_this_tick > 0
+            {
+                if let Some(fade) = self
+                    .crossfade
+                    .as_mut()
+                    .filter(|fade| !fade.not_ready_this_tick)
+                {
+                    fade.announced = true;
+                    drop(self.fire_event(EventMessage::ChangeState(
+                        incoming,
+                        TrackStateChange::CrossfadeStart,
+                    )));
+                }
+            }
+        }
         if self.config.async_frame_buffering {
             self.advance_crossfade_clock();
         }
@@ -951,10 +970,8 @@ impl Mixer {
         }
     }
 
-    fn apply_crossfade_volumes(&mut self) {
-        let Some(mut cf) = self.crossfade.take() else {
-            return;
-        };
+    fn apply_crossfade_volumes(&mut self) -> Option<(usize, usize)> {
+        let mut cf = self.crossfade.take()?;
         let out_idx = self
             .track_handles
             .iter()
@@ -971,7 +988,7 @@ impl Mixer {
                     TrackStateChange::Volume(cf.master_volume),
                 )));
             }
-            return;
+            return None;
         };
         if self.tracks[oi].playing.is_done() || self.tracks[ii].playing.is_done() {
             let survivor = if self.tracks[oi].playing.is_done() {
@@ -984,7 +1001,7 @@ impl Mixer {
                 survivor,
                 TrackStateChange::Volume(cf.master_volume),
             )));
-            return;
+            return None;
         }
         if !self.tracks[oi].playing.is_playing()
             || !self.tracks[ii].playing.is_playing()
@@ -992,7 +1009,7 @@ impl Mixer {
             || self.tracks[oi].is_opus_fallback_staging(&self.thread_pool)
         {
             self.crossfade = Some(cf);
-            return;
+            return None;
         }
 
         let next_elapsed = cf.elapsed.saturating_add(TIMESTEP_LENGTH);
@@ -1000,7 +1017,9 @@ impl Mixer {
         self.tracks[oi].volume = cf.master_volume * cf.curve.ease_out(progress) as f32;
         self.tracks[ii].volume = cf.master_volume * cf.curve.ease(progress) as f32;
         cf.active_this_tick = true;
+        let overlap = (!cf.announced).then_some((oi, ii));
         self.crossfade = Some(cf);
+        overlap
     }
 
     fn advance_crossfade_clock(&mut self) {
@@ -1528,7 +1547,7 @@ mod filter_tests {
     #[tokio::test]
     #[ntest::timeout(10_000)]
     async fn crossfade_freezes_clock_during_not_ready_and_resumes() {
-        let (mut mixer, _listeners) = Mixer::mock(Handle::current(), false);
+        let (mut mixer, listeners) = Mixer::mock(Handle::current(), false);
         Arc::make_mut(&mut mixer.config).async_frame_buffering = true;
         let pool = mixer.thread_pool.clone();
 
@@ -1590,6 +1609,7 @@ mod filter_tests {
             master_volume: 1.0,
             active_this_tick: false,
             not_ready_this_tick: false,
+            announced: false,
         });
 
         let mut pkt = [0u8; VOICE_PACKET_MAX];
@@ -1598,12 +1618,27 @@ mod filter_tests {
             let _ = mixer.mix_and_build_packet(&mut pkt).unwrap();
             assert_eq!(mixer.crossfade.as_ref().unwrap().elapsed, Duration::ZERO);
             assert!(mixer.tracks[0].playing.is_playing());
+            assert!(!listeners.1.drain().any(|msg| matches!(
+                msg,
+                EventMessage::ChangeState(_, TrackStateChange::CrossfadeStart)
+            )));
         }
 
         // Push 3 Live frames into incoming -> elapsed advances (20ms, 40ms, 60ms) and finishes!
         in_queue.push_pcm_frames(3, 0.5);
         for step in 1..=3 {
             let _ = mixer.mix_and_build_packet(&mut pkt).unwrap();
+            assert_eq!(
+                listeners
+                    .1
+                    .drain()
+                    .filter(|msg| matches!(
+                        msg,
+                        EventMessage::ChangeState(1, TrackStateChange::CrossfadeStart)
+                    ))
+                    .count(),
+                usize::from(step == 1)
+            );
             if step < 3 {
                 assert_eq!(
                     mixer.crossfade.as_ref().unwrap().elapsed,

@@ -1,6 +1,6 @@
 use super::message::*;
 use crate::{
-    events::{EventStore, GlobalEvents, TrackEvent},
+    events::{EventContext, EventStore, GlobalEvents, TrackEvent},
     tracks::{ReadyState, TrackHandle, TrackState},
 };
 use flume::Receiver;
@@ -102,6 +102,18 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
                         // Massive, unprecedented state changes.
                         *state = new;
                         clock_updated[i] = true;
+                    },
+                    TrackStateChange::CrossfadeStart => {
+                        // Dispatch before the same tick can publish either track's end.
+                        let tracks = [(&*state, &handles[i])];
+                        let event = TrackEvent::CrossfadeStart.into();
+                        events[i]
+                            .process_untimed(state.position, event, EventContext::Track(&tracks))
+                            .await;
+                        global
+                            .store
+                            .process_untimed(global.time, event, EventContext::Track(&tracks))
+                            .await;
                     },
                     TrackStateChange::Ready(ready_state) => {
                         state.ready = ready_state;

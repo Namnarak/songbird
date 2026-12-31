@@ -35,4 +35,5 @@ pub enum TrackStateChange {
     Loops(LoopState, bool),
     Total(TrackState),
     Ready(ReadyState),
+    CrossfadeStart,
 }
