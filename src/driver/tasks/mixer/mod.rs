@@ -759,11 +759,11 @@ impl Mixer {
 
             Ok(1)
         } else {
-            self.prep_packet(mix_len, packet)
+            self.prep_packet(mix_len, packet, protect_dave_payload)
         };
 
         #[cfg(not(test))]
-        let out = self.prep_packet(mix_len, packet);
+        let out = self.prep_packet(mix_len, packet, protect_dave_payload);
 
         match out {
             Ok(0) => {},
@@ -795,7 +795,12 @@ impl Mixer {
     }
 
     #[inline]
-    fn prep_packet(&mut self, mix_len: MixType, packet: &mut [u8]) -> Result<usize> {
+    fn prep_packet(
+        &mut self,
+        mix_len: MixType,
+        packet: &mut [u8],
+        protect_dave: impl FnOnce(&MixerConnection, &mut [u8], usize) -> Result<Option<usize>>,
+    ) -> Result<usize> {
         let send_buffer = self.sample_buffer.samples();
 
         let Some(conn) = self.conn_active.as_mut() else {
@@ -824,22 +829,15 @@ impl Mixer {
         };
 
         if conn.dave_protocol_version.load(Ordering::Acquire) != 0 {
-            let mut session = conn.dave_session.write().map_err(|_| Error::DaveEncrypt)?;
-            if conn.dave_protocol_version.load(Ordering::Acquire) != 0 {
-                let Some(session) = session.as_mut().filter(|session| session.can_encrypt()) else {
-                    return Ok(0);
-                };
-                let encrypted = session
-                    .encrypt_opus(&payload[first_payload_byte..first_payload_byte + payload_len])?
-                    .into_owned();
-                payload_len = encrypted.len();
-                if first_payload_byte + payload_len > total_payload_space {
-                    return Err(Error::DaveEncrypt);
-                }
-
-                payload[first_payload_byte..first_payload_byte + payload_len]
-                    .copy_from_slice(&encrypted);
-            }
+            let Some(protected_len) = protect_dave(
+                conn,
+                &mut payload[first_payload_byte..total_payload_space],
+                payload_len,
+            )?
+            else {
+                return Ok(0);
+            };
+            payload_len = protected_len;
         }
 
         if first_payload_byte + payload_len > total_payload_space {
@@ -1317,6 +1315,28 @@ impl Mixer {
         }
         drained_any
     }
+}
+
+fn protect_dave_payload(
+    conn: &MixerConnection,
+    payload: &mut [u8],
+    opus_len: usize,
+) -> Result<Option<usize>> {
+    let mut session = conn.dave_session.write().map_err(|_| Error::DaveEncrypt)?;
+    if conn.dave_protocol_version.load(Ordering::Acquire) == 0 {
+        return Ok(Some(opus_len));
+    }
+
+    let Some(session) = session.as_mut().filter(|session| session.can_encrypt()) else {
+        return Ok(None);
+    };
+    let encrypted = session.encrypt_opus(&payload[..opus_len])?.into_owned();
+    let encrypted_len = encrypted.len();
+    let Some(output) = payload.get_mut(..encrypted_len) else {
+        return Err(Error::DaveEncrypt);
+    };
+    output.copy_from_slice(&encrypted);
+    Ok(Some(encrypted_len))
 }
 
 #[cfg(test)]

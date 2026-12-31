@@ -18,7 +18,12 @@ async fn phase1_packet_is_suppressed_until_dave_can_encrypt() {
     let session = Arc::clone(&conn.dave_session);
     version.store(0, Ordering::Release);
     let frame = MixType::MixedPcm(MONO_FRAME_SIZE);
-    assert!(mixer.prep_packet(frame, &mut packet).unwrap() > 0);
+    assert!(
+        mixer
+            .prep_packet(frame, &mut packet, protect_dave_payload)
+            .unwrap()
+            > 0
+    );
 
     version.store(davey::DAVE_PROTOCOL_VERSION, Ordering::Release);
     let protocol = NonZeroU16::new(davey::DAVE_PROTOCOL_VERSION).unwrap();
@@ -26,6 +31,11 @@ async fn phase1_packet_is_suppressed_until_dave_can_encrypt() {
     assert!(!unready.can_encrypt());
     for next in [Some(unready), None] {
         *session.write().unwrap() = next;
-        assert_eq!(mixer.prep_packet(frame, &mut packet).unwrap(), 0);
+        assert_eq!(
+            mixer
+                .prep_packet(frame, &mut packet, protect_dave_payload)
+                .unwrap(),
+            0
+        );
     }
 }
