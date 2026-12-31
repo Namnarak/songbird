@@ -260,8 +260,13 @@ impl Mixer {
     }
 
     pub(crate) fn full_reconnect_gateway(&mut self) -> StdResult<(), SendError<CoreMessage>> {
-        self.conn_active = None;
-        self.interconnect.core.send(CoreMessage::FullReconnect)
+        self.ws = None;
+        if let Some(conn) = self.conn_active.take() {
+            self.interconnect
+                .core
+                .send(CoreMessage::FullReconnect(conn.attempt_idx))?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -358,6 +363,7 @@ impl Mixer {
             },
             MixerMessage::DropConn => {
                 self.conn_active = None;
+                self.ws = None;
                 Ok(())
             },
             MixerMessage::ReplaceInterconnect(i) => {

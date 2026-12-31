@@ -751,6 +751,7 @@ async fn shared_worker_scale() {
         #[cfg(feature = "receive")]
         let (udp_rx, _udp_messages) = flume::unbounded();
         let connection = MixerConnection {
+            attempt_idx: 0,
             cipher: mode.cipher_from_key(&[0u8; 32]).unwrap(),
             crypto_state: mode.into(),
             dave_session: Arc::new(RwLock::new(None)),

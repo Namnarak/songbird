@@ -19,6 +19,7 @@ use std::{
 use symphonia_core::{errors::Error as SymphoniaError, formats::SeekedTo};
 
 pub struct MixerConnection {
+    pub attempt_idx: usize,
     pub cipher: Cipher,
     pub crypto_state: CryptoState,
     pub dave_session: Arc<RwLock<Option<davey::DaveSession>>>,

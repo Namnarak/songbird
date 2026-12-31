@@ -23,8 +23,8 @@ pub enum CoreMessage {
     RemoveGlobalEvents,
     SetConfig(Config),
     Mute(bool),
-    Reconnect,
-    FullReconnect,
+    Reconnect(usize),
+    FullReconnect(usize),
     RebuildInterconnect,
     Poison,
 }

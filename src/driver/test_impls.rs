@@ -76,6 +76,7 @@ impl Mixer {
 
         #[cfg(feature = "receive")]
         let fake_conn = MixerConnection {
+            attempt_idx: 0,
             cipher,
             crypto_state,
             dave_session,
@@ -86,6 +87,7 @@ impl Mixer {
 
         #[cfg(not(feature = "receive"))]
         let fake_conn = MixerConnection {
+            attempt_idx: 0,
             cipher,
             crypto_state,
             dave_session,

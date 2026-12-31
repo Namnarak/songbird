@@ -30,7 +30,7 @@ use std::sync::{
     Arc, RwLock,
 };
 use std::{net::IpAddr, num::NonZeroU16, str::FromStr};
-use tokio::{net::UdpSocket, spawn, time::timeout};
+use tokio::{net::UdpSocket, spawn, task::AbortHandle, time::timeout};
 use tracing::{debug, info, instrument};
 use url::Url;
 
@@ -38,6 +38,7 @@ pub(crate) struct Connection {
     pub(crate) info: ConnectionInfo,
     pub(crate) ssrc: u32,
     pub(crate) ws: Sender<WsMessage>,
+    pub(crate) ws_task: AbortHandle,
 }
 
 impl Connection {
@@ -226,6 +227,7 @@ impl Connection {
         let ssrc = ready.ssrc;
 
         let mix_conn = MixerConnection {
+            attempt_idx: idx,
             #[cfg(feature = "receive")]
             cipher: cipher.clone(),
             #[cfg(not(feature = "receive"))]
@@ -269,7 +271,7 @@ impl Connection {
             ssrc_tracker.clone(),
         );
 
-        spawn(ws_task::runner(interconnect.clone(), ws_state));
+        let ws_task = spawn(ws_task::runner(interconnect.clone(), ws_state)).abort_handle();
 
         #[cfg(feature = "receive")]
         spawn(udp_rx::runner(
@@ -290,6 +292,7 @@ impl Connection {
             info,
             ssrc,
             ws: ws_msg_tx,
+            ws_task,
         })
     }
 
@@ -359,6 +362,7 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.ws_task.abort();
         info!("Disconnected");
     }
 }

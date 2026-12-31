@@ -22,7 +22,7 @@ use crate::{
 use flume::{Receiver, Sender};
 use message::*;
 use std::sync::{atomic::Ordering, Arc};
-use tokio::{spawn, time::sleep as tsleep};
+use tokio::{spawn, task::JoinHandle, time::sleep as tsleep};
 use tracing::{debug, instrument, trace};
 
 pub(crate) fn start(
@@ -95,9 +95,9 @@ async fn run_messages(
                 };
 
                 if connection.as_ref().is_none_or(|conn| conn.info != info) {
-                    // Reset live connection telemetry before replacing a previous voice session.
-                    if connection.take().is_some() {
-                        telemetry.reset_connection();
+                    discard_retry(&mut retrying);
+                    if let Some(conn) = connection.take() {
+                        retire_connection(&conn, &interconnect, &telemetry).await;
                     }
                     // Only *actually* reconnect if the conn info changed, or we don't have an
                     // active connection.
@@ -123,13 +123,14 @@ async fn run_messages(
                 }
             },
             CoreMessage::Disconnect => {
+                attempt_idx = attempt_idx.wrapping_add(1);
+                discard_retry(&mut retrying);
                 let last_conn = connection.take();
-                telemetry.reset_connection();
-                drop(interconnect.mixer.send(MixerMessage::DropConn));
-                drop(interconnect.mixer.send(MixerMessage::RebuildEncoder));
+                detach_mixer(&interconnect, &telemetry);
 
                 if let Some(conn) = last_conn {
                     close_ws(&conn).await;
+                    telemetry.reset_connection();
                     drop(interconnect.events.send(EventMessage::FireCoreEvent(
                         CoreContext::DriverDisconnect(InternalDisconnect {
                             kind: DisconnectKind::Runtime,
@@ -145,9 +146,9 @@ async fn run_messages(
                 // if it *is* a match, the conn needs to die!
                 // (as the WS channel has truly given up the ghost).
                 let conn = if ws_idx == attempt_idx {
-                    telemetry.reset_connection();
-                    drop(interconnect.mixer.send(MixerMessage::DropConn));
-                    drop(interconnect.mixer.send(MixerMessage::RebuildEncoder));
+                    attempt_idx = attempt_idx.wrapping_add(1);
+                    discard_retry(&mut retrying);
+                    detach_mixer(&interconnect, &telemetry);
                     connection.take()
                 } else {
                     reason = None;
@@ -200,71 +201,63 @@ async fn run_messages(
             CoreMessage::Mute(m) => {
                 drop(interconnect.mixer.send(MixerMessage::SetMute(m)));
             },
-            CoreMessage::Reconnect => {
+            CoreMessage::Reconnect(idx) if idx == attempt_idx => {
                 if let Some(mut conn) = connection.take() {
                     telemetry.reconnects.fetch_add(1, Ordering::Relaxed);
                     // try once: if interconnect, try again.
                     // if still issue, full connect.
                     let info = conn.info.clone();
 
-                    let full_connect = match conn.reconnect(&config).await {
-                        Ok(()) => {
-                            connection = Some(conn);
-                            false
-                        },
+                    let resumed = match conn.reconnect(&config).await {
+                        Ok(()) => true,
                         Err(ConnectionError::InterconnectFailure(_)) => {
                             interconnect.restart_volatile_internals();
 
-                            match conn.reconnect(&config).await {
-                                Ok(()) => {
-                                    connection = Some(conn);
-                                    false
-                                },
-                                _ => true,
-                            }
+                            conn.reconnect(&config).await.is_ok()
                         },
-                        _ => true,
+                        _ => false,
                     };
 
-                    if full_connect {
-                        telemetry.reset_connection();
+                    if resumed {
+                        drop(interconnect.events.send(EventMessage::FireCoreEvent(
+                            CoreContext::DriverReconnect(InternalConnect {
+                                info,
+                                ssrc: conn.ssrc,
+                            }),
+                        )));
+                        connection = Some(conn);
+                    } else {
+                        retire_connection(&conn, &interconnect, &telemetry).await;
                         connection = ConnectionRetryData::reconnect(info, &mut attempt_idx)
                             .attempt(&mut retrying, &interconnect, &config, &telemetry)
                             .await;
-                    } else if let Some(ref connection) = &connection {
-                        drop(interconnect.events.send(EventMessage::FireCoreEvent(
-                            CoreContext::DriverReconnect(InternalConnect {
-                                info: connection.info.clone(),
-                                ssrc: connection.ssrc,
-                            }),
-                        )));
                     }
                 }
             },
-            CoreMessage::FullReconnect => {
-                telemetry.reset_connection();
+            CoreMessage::FullReconnect(idx) if idx == attempt_idx => {
                 if let Some(conn) = connection.take() {
                     telemetry.reconnects.fetch_add(1, Ordering::Relaxed);
                     let info = conn.info.clone();
-
+                    retire_connection(&conn, &interconnect, &telemetry).await;
                     connection = ConnectionRetryData::reconnect(info, &mut attempt_idx)
                         .attempt(&mut retrying, &interconnect, &config, &telemetry)
                         .await;
                 }
             },
+            CoreMessage::Reconnect(_) | CoreMessage::FullReconnect(_) => {},
             CoreMessage::RebuildInterconnect => {
                 interconnect.restart_volatile_internals();
             },
             CoreMessage::Poison => {
-                telemetry.reset_connection();
                 if let Some(conn) = connection.take() {
-                    close_ws(&conn).await;
+                    retire_connection(&conn, &interconnect, &telemetry).await;
                 }
                 break;
             },
         }
     }
 
+    discard_retry(&mut retrying);
     trace!("Main thread exited");
     interconnect.poison_all();
 }
@@ -275,6 +268,34 @@ async fn close_ws(conn: &Connection) {
         let _ =
             tokio::time::timeout(std::time::Duration::from_millis(250), ack_rx.recv_async()).await;
     }
+    conn.ws_task.abort();
+}
+
+fn detach_mixer(interconnect: &Interconnect, telemetry: &DriverTelemetry) {
+    telemetry.reset_connection();
+    drop(interconnect.mixer.send(MixerMessage::DropConn));
+    drop(interconnect.mixer.send(MixerMessage::RebuildEncoder));
+}
+
+async fn retire_connection(
+    conn: &Connection,
+    interconnect: &Interconnect,
+    telemetry: &DriverTelemetry,
+) {
+    detach_mixer(interconnect, telemetry);
+    close_ws(conn).await;
+    telemetry.reset_connection();
+}
+
+fn discard_retry(retrying: &mut Option<ConnectionRetryData>) {
+    if let Some(retry) = retrying.take() {
+        if let Some(timer) = retry.timer {
+            timer.abort();
+        }
+        if let ConnectionFlavour::Connect(result) = retry.flavour {
+            drop(result.send(Err(ConnectionError::AttemptDiscarded)));
+        }
+    }
 }
 
 struct ConnectionRetryData {
@@ -283,6 +304,7 @@ struct ConnectionRetryData {
     last_wait: Option<FloatDuration>,
     info: ConnectionInfo,
     idx: usize,
+    timer: Option<JoinHandle<()>>,
 }
 
 impl ConnectionRetryData {
@@ -307,6 +329,7 @@ impl ConnectionRetryData {
             last_wait: None,
             info,
             idx: *idx_src,
+            timer: None,
         }
     }
 
@@ -354,13 +377,13 @@ impl ConnectionRetryData {
             Err(why) => {
                 debug!("Failed to connect for {:?}: {}", self.info.guild_id, why);
                 if let Some(t) = config.driver_retry.retry_in(self.last_wait, self.attempts) {
-                    let remote_ic = interconnect.clone();
+                    let core = interconnect.core.clone();
                     let idx = self.idx;
 
-                    spawn(async move {
+                    self.timer = Some(spawn(async move {
                         tsleep(t.into()).await;
-                        drop(remote_ic.core.send(CoreMessage::RetryConnect(idx)));
-                    });
+                        drop(core.send(CoreMessage::RetryConnect(idx)));
+                    }));
 
                     self.attempts += 1;
                     self.last_wait = Some(t);
@@ -412,3 +435,6 @@ enum ConnectionFlavour {
     Connect(Sender<Result<(), ConnectionError>>),
     Reconnect,
 }
+
+#[cfg(test)]
+mod retirement_tests;
