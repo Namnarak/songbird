@@ -19,7 +19,6 @@ use flume::Receiver;
 use std::{
     io::Cursor,
     net::UdpSocket,
-    num::NonZeroU16,
     sync::{atomic::AtomicU16, Arc, RwLock},
 };
 use tokio::runtime::Handle;
@@ -72,16 +71,8 @@ impl Mixer {
         let mode = CryptoMode::Aes256Gcm;
         let cipher = mode.cipher_from_key(&[0u8; 32]).unwrap();
         let crypto_state = mode.into();
-        let dave_protocol_version = Arc::new(AtomicU16::new(davey::DAVE_PROTOCOL_VERSION));
-        let dave_session = Arc::new(RwLock::new(Some(
-            davey::DaveSession::new(
-                NonZeroU16::new(1).expect("failed to initialize NonZeroU16 from static value"),
-                1,
-                1,
-                None,
-            )
-            .expect("failed to initialize davey::DaveSession"),
-        )));
+        let dave_protocol_version = Arc::new(AtomicU16::new(0));
+        let dave_session = Arc::new(RwLock::new(None));
 
         #[cfg(feature = "receive")]
         let fake_conn = MixerConnection {

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod dave_tests;
 mod frame_stream;
 pub mod mix_logic;
 mod pool;
@@ -816,25 +818,21 @@ impl Mixer {
         };
 
         if conn.dave_protocol_version.load(Ordering::Acquire) != 0 {
-            if let Some(ref mut dave_session) = *conn.dave_session.write().unwrap() {
-                if dave_session.is_ready() {
-                    if !dave_session.can_encrypt() {
-                        return Ok(0);
-                    }
-
-                    let encrypted = dave_session
-                        .encrypt_opus(
-                            &payload[first_payload_byte..first_payload_byte + payload_len],
-                        )?
-                        .into_owned();
-                    payload_len = encrypted.len();
-                    if first_payload_byte + payload_len > total_payload_space {
-                        return Err(Error::DaveEncrypt);
-                    }
-
-                    payload[first_payload_byte..first_payload_byte + payload_len]
-                        .copy_from_slice(&encrypted);
+            let mut session = conn.dave_session.write().map_err(|_| Error::DaveEncrypt)?;
+            if conn.dave_protocol_version.load(Ordering::Acquire) != 0 {
+                let Some(session) = session.as_mut().filter(|session| session.can_encrypt()) else {
+                    return Ok(0);
+                };
+                let encrypted = session
+                    .encrypt_opus(&payload[first_payload_byte..first_payload_byte + payload_len])?
+                    .into_owned();
+                payload_len = encrypted.len();
+                if first_payload_byte + payload_len > total_payload_space {
+                    return Err(Error::DaveEncrypt);
                 }
+
+                payload[first_payload_byte..first_payload_byte + payload_len]
+                    .copy_from_slice(&encrypted);
             }
         }
 
