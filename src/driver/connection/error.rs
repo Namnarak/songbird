@@ -113,13 +113,12 @@ impl fmt::Display for Error {
             Self::CryptoModeUnavailable => write!(f, "server did not offer chosen encryption mode"),
             Self::DaveCreateKeyPackageError(e) => e.fmt(f),
             Self::DaveInitializationError(e) => e.fmt(f),
-            Self::EgressDenied(e) => e.fmt(f),
             Self::EndpointUrl => write!(f, "endpoint URL received from gateway was invalid"),
             Self::IllegalDiscoveryResponse => {
                 write!(f, "IP discovery/NAT punching response was invalid")
             },
             Self::IllegalIp => write!(f, "IP discovery/NAT punching response had bad IP value"),
-            Self::Io(e) => e.fmt(f),
+            Self::EgressDenied(e) | Self::Io(e) => e.fmt(f),
             Self::Json(e) => e.fmt(f),
             Self::InterconnectFailure(e) => write!(f, "failed to contact other task ({e:?})"),
             Self::Ws(e) => write!(f, "websocket issue ({e:?})."),
