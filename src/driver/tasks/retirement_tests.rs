@@ -168,3 +168,61 @@ async fn phase1_leave_discards_a_pending_connection_retry() {
         "pending retry survived leave: {outcome:?}"
     );
 }
+
+#[tokio::test]
+async fn voice_policy_denial_fails_immediately_without_retries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct DenyAll(AtomicUsize);
+    impl crate::config::VoiceEgressPolicy for DenyAll {
+        fn check_gateway(&self, _: &url::Url) -> std::io::Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "blocked by policy",
+            ))
+        }
+        fn check_gateway_address(&self, _: &url::Url, _: std::net::IpAddr) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn check_udp(&self, _: &url::Url, _: std::net::SocketAddr) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let policy = Arc::new(DenyAll(AtomicUsize::new(0)));
+    let (core_tx, core_rx) = flume::bounded(8);
+    let (mixer, _mixer_rx) = flume::bounded(8);
+    let (events, _event_rx) = flume::bounded(8);
+    let config = Config::default()
+        .voice_egress(policy.clone())
+        .driver_retry(Retry {
+            retry_limit: std::num::NonZeroU8::new(3),
+            strategy: Strategy::Every(Duration::from_secs(60).into()),
+        });
+    tokio::spawn(run_messages(
+        config,
+        core_rx,
+        Interconnect {
+            core: core_tx.clone(),
+            mixer,
+            events,
+        },
+        Arc::new(DriverTelemetry::default()),
+        None,
+    ));
+
+    let mut info = invalid_endpoint(1);
+    info.endpoint = String::from("evil.example:443");
+    let (result, result_rx) = flume::bounded(1);
+    core_tx
+        .send(CoreMessage::ConnectWithResult(info, result))
+        .unwrap();
+
+    let outcome = timeout(Duration::from_secs(1), result_rx.recv_async()).await;
+    core_tx.send(CoreMessage::Poison).unwrap();
+    assert!(
+        matches!(outcome, Ok(Ok(Err(ConnectionError::EgressDenied(_))))),
+        "policy denial must fail immediately without retrying: {outcome:?}"
+    );
+    assert_eq!(policy.0.load(Ordering::SeqCst), 1);
+}

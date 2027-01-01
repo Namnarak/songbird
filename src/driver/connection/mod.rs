@@ -131,7 +131,9 @@ impl Connection {
         );
 
         if let Some(policy) = &config.voice_egress {
-            policy.check_udp(&url, (ready.ip, ready.port).into())?;
+            policy
+                .check_udp(&url, (ready.ip, ready.port).into())
+                .map_err(Error::EgressDenied)?;
         }
         let udp = UdpSocket::bind("0.0.0.0:0").await?;
 
@@ -378,7 +380,7 @@ impl Drop for Connection {
 async fn connect_gateway(url: &Url, config: &Config) -> Result<WsStream> {
     let policy = config.voice_egress.as_deref();
     if let Some(policy) = policy {
-        policy.check_gateway(url)?;
+        policy.check_gateway(url).map_err(Error::EgressDenied)?;
     }
     let port = url.port_or_known_default().ok_or(Error::EndpointUrl)?;
     let host = url
@@ -388,7 +390,9 @@ async fn connect_gateway(url: &Url, config: &Config) -> Result<WsStream> {
     let addresses: Vec<_> = lookup_host((host, port)).await?.collect();
     if let Some(policy) = policy {
         for address in &addresses {
-            policy.check_gateway_address(url, address.ip())?;
+            policy
+                .check_gateway_address(url, address.ip())
+                .map_err(Error::EgressDenied)?;
         }
     }
     // Dial these exact addresses so TLS cannot trigger a second lookup.

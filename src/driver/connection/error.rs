@@ -34,6 +34,8 @@ pub enum Error {
     /// An error occured during initialization of the DAVE session.
     #[cfg(feature = "driver")]
     DaveInitializationError(DaveyInitError),
+    /// An outbound egress policy rejected the voice gateway or UDP destination.
+    EgressDenied(IoError),
     /// An indicator that an endpoint URL was invalid.
     EndpointUrl,
     /// Discord failed to correctly respond to IP discovery.
@@ -111,6 +113,7 @@ impl fmt::Display for Error {
             Self::CryptoModeUnavailable => write!(f, "server did not offer chosen encryption mode"),
             Self::DaveCreateKeyPackageError(e) => e.fmt(f),
             Self::DaveInitializationError(e) => e.fmt(f),
+            Self::EgressDenied(e) => e.fmt(f),
             Self::EndpointUrl => write!(f, "endpoint URL received from gateway was invalid"),
             Self::IllegalDiscoveryResponse => {
                 write!(f, "IP discovery/NAT punching response was invalid")
@@ -141,7 +144,7 @@ impl StdError for Error {
             | Error::InterconnectFailure(_)
             | Error::Ws(_)
             | Error::TimedOut => None,
-            Error::Io(e) => e.source(),
+            Error::EgressDenied(e) | Error::Io(e) => e.source(),
             Error::Json(e) => e.source(),
         }
     }

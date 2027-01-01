@@ -376,7 +376,12 @@ impl ConnectionRetryData {
             },
             Err(why) => {
                 debug!("Failed to connect for {:?}: {}", self.info.guild_id, why);
-                if let Some(t) = config.driver_retry.retry_in(self.last_wait, self.attempts) {
+                let retry_in = if matches!(why, ConnectionError::EgressDenied(_)) {
+                    None
+                } else {
+                    config.driver_retry.retry_in(self.last_wait, self.attempts)
+                };
+                if let Some(t) = retry_in {
                     let core = interconnect.core.clone();
                     let idx = self.idx;
 
