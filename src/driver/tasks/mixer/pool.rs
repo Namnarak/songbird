@@ -346,13 +346,15 @@ fn seek_forward_packets(input: &mut Parsed, seek_time: &SeekTo) -> SymphResult<S
         SeekTo::TimeStamp { ts, .. } => ts,
     };
     loop {
-        match input.format.next_packet() {
+        match input.next_packet() {
             Ok(pkt) => {
                 if pkt.track_id() == track_id && pkt.ts() >= required_ts {
+                    let actual_ts = pkt.ts();
+                    input.pending_packet = Some(pkt);
                     return Ok(SeekedTo {
                         track_id,
                         required_ts,
-                        actual_ts: pkt.ts(),
+                        actual_ts,
                     });
                 }
             },
@@ -427,6 +429,131 @@ mod tests {
             result.unwrap().unwrap().unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[tokio::test]
+    async fn saturated_read_timeout_reports_track_error() {
+        use crate::{
+            constants::{MONO_FRAME_SIZE, STEREO_FRAME_SIZE, VOICE_PACKET_MAX},
+            driver::tasks::mixer::{MixType, Mixer},
+            input::{
+                codecs::{get_codec_registry, get_probe},
+                AsyncAdapterStream, AsyncReadOnlySource, RawAdapter,
+            },
+            tracks::{PlayError, PlayMode, Track},
+        };
+        use std::io::Read;
+        use symphonia_core::audio::Signal;
+        use tokio::io::AsyncWriteExt;
+
+        let handle = Handle::current();
+        let pool = BlockyTaskPool::with_limits(handle.clone(), 1, 1);
+        let (reader, _guard) = tokio::io::duplex(8);
+        let mut stalled = AsyncAdapterStream::new(Box::new(AsyncReadOnlySource::new(reader)), 8);
+        pool.execute_job(move || {
+            let _ = stalled.read(&mut [0]);
+        });
+
+        let pcm = [0_u8; STEREO_FRAME_SIZE * std::mem::size_of::<f32>()];
+        let (reader, mut writer) = tokio::io::duplex(pcm.len());
+        writer.write_all(&pcm).await.unwrap();
+        let source = AsyncAdapterStream::new(Box::new(AsyncReadOnlySource::new(reader)), pcm.len());
+        let (tx, rx) = flume::bounded(1);
+        pool.execute_job(move || {
+            let _runtime = handle.enter();
+            let (mut mixer, _listeners) = Mixer::mock(handle.clone(), false);
+            let Input::Live(live, _) = Input::from(RawAdapter::new(source, 48_000, 2)) else {
+                unreachable!()
+            };
+            let parsed = live.promote(get_codec_registry(), get_probe()).unwrap();
+            let (_, ctx) = Track::from(Input::Live(parsed, None)).into_context();
+            mixer.add_track(ctx).unwrap();
+            let mut packet = [0; VOICE_PACKET_MAX];
+            mixer.symph_mix.render_silence(None);
+            assert_eq!(
+                mixer.mix_tracks(&mut packet),
+                MixType::MixedPcm(MONO_FRAME_SIZE)
+            );
+            assert!(matches!(mixer.tracks[0].playing, PlayMode::Play));
+            let start = Instant::now();
+            mixer.mix_tracks(&mut packet);
+            tx.send((start.elapsed(), mixer.tracks[0].playing.clone()))
+                .unwrap();
+        });
+
+        let (elapsed, mode) = tokio::time::timeout(Duration::from_secs(3), rx.recv_async())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(elapsed >= Duration::from_millis(250));
+        let PlayMode::Errored(PlayError::Decode(err)) = mode else {
+            panic!("saturated read returned {mode:?} after {elapsed:?}")
+        };
+        assert!(
+            matches!(err.as_ref(), SymphError::IoError(e) if e.kind() == io::ErrorKind::TimedOut)
+        );
+    }
+
+    #[test]
+    fn forward_seek_preserves_the_last_packet() {
+        use crate::{
+            constants::MONO_FRAME_SIZE,
+            driver::tasks::mixer::{MixStatus, MixType},
+            input::{
+                codecs::{get_codec_registry, get_probe},
+                RawAdapter,
+            },
+        };
+        use symphonia_core::{
+            audio::{AudioBuffer, Layout, Signal, SignalSpec},
+            io::ReadOnlySource,
+        };
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let pool = BlockyTaskPool::new(runtime.handle().clone());
+        let pcm = [0.0_f32, 0.5]
+            .into_iter()
+            .flat_map(|s| s.to_le_bytes().repeat(MONO_FRAME_SIZE))
+            .collect::<Vec<_>>();
+        let source = ReadOnlySource::new(io::Cursor::new(pcm));
+        let Input::Live(live, _) = Input::from(RawAdapter::new(source, 48_000, 1)) else {
+            unreachable!()
+        };
+        let LiveInput::Parsed(mut parsed) =
+            live.promote(get_codec_registry(), get_probe()).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(!parsed.supports_backseek);
+        let target = SeekTo::TimeStamp {
+            ts: 960,
+            track_id: parsed.track_id,
+        };
+        let seeked = seek_forward_packets(&mut parsed, &target).unwrap();
+        assert_eq!(seeked.actual_ts, 960);
+        parsed.decoder.reset();
+
+        let mut stream = FrameStream::preload_from_parsed(
+            &pool,
+            parsed,
+            DecodeState::default(),
+            Duration::from_millis(100),
+            1,
+            false,
+            || false,
+        )
+        .unwrap();
+        let spec = SignalSpec::new_with_layout(48_000, Layout::Mono);
+        let mut mixed = AudioBuffer::new(MONO_FRAME_SIZE as u64, spec);
+        mixed.render_silence(None);
+        let (kind, status) = stream.try_pull(&pool, false, &mut mixed, 1.0, None);
+        assert_eq!(kind, MixType::MixedPcm(MONO_FRAME_SIZE));
+        assert!(matches!(status, MixStatus::Live));
+        assert!((mixed.chan(0)[0] - 0.5).abs() < f32::EPSILON);
+        assert!(matches!(
+            stream.try_pull(&pool, false, &mut mixed, 1.0, None).1,
+            MixStatus::Ended
+        ));
     }
 
     #[test]

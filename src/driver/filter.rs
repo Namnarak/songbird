@@ -89,6 +89,9 @@ pub trait AudioFilter: Send + 'static {
         0
     }
 
+    /// Releases buffered audio after the last input frame.
+    fn finish(&mut self) {}
+
     /// Resets internal filter state (delay lines, phases, buffered audio).
     fn reset(&mut self);
 

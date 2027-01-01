@@ -84,13 +84,11 @@ impl DecodeState {
         self.resampler = None;
     }
 
-    pub fn record_and_check_passthrough_strike_final(&mut self, fatal: bool) -> bool {
+    pub fn record_passthrough_strike(&mut self, fatal: bool) {
         self.passthrough_violations = self.passthrough_violations.saturating_add(1);
-        let blocked = fatal || self.passthrough_violations > OPUS_PASSTHROUGH_STRIKE_LIMIT;
-        if blocked {
+        if fatal || self.passthrough_violations > OPUS_PASSTHROUGH_STRIKE_LIMIT {
             self.passthrough = Passthrough::Block;
         }
-        blocked
     }
 }
 

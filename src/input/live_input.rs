@@ -261,6 +261,7 @@ impl LiveInput {
 
             let p = Parsed {
                 format,
+                pending_packet: None,
                 decoder,
                 track_id,
                 meta,

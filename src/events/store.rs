@@ -208,7 +208,12 @@ impl GlobalEvents {
             }
         }
 
-        for (evt, indices) in &self.awaiting_tick {
+        // A failed track queues both Error and End in the same tick.
+        let before_end = self
+            .awaiting_tick
+            .iter()
+            .filter(|(evt, _)| **evt != TrackEvent::End);
+        for (evt, indices) in before_end.chain(self.awaiting_tick.get_key_value(&TrackEvent::End)) {
             let untimed = (*evt).into();
 
             if !indices.is_empty() {
@@ -284,6 +289,54 @@ mod tests {
         async fn act(&self, _: &EventContext<'_>) -> Option<Event> {
             self.0.fetch_add(1, Ordering::Relaxed);
             None
+        }
+    }
+
+    struct Record(TrackEvent, Arc<parking_lot::Mutex<Vec<TrackEvent>>>);
+
+    #[async_trait::async_trait]
+    impl EventHandler for Record {
+        async fn act(&self, _: &EventContext<'_>) -> Option<Event> {
+            self.1.lock().push(self.0);
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_track_fires_one_error_then_one_end() {
+        use crate::tracks::PlayError;
+        use symphonia_core::errors::Error;
+
+        let (handle, _) = Track::from(Input::from(Vec::<u8>::new())).into_context();
+        let mut handles = [handle];
+        let mode = PlayMode::Errored(PlayError::Decode(Arc::new(Error::DecodeError("fixture"))));
+        let mut states = [TrackState {
+            playing: mode.clone(),
+            ..TrackState::default()
+        }];
+        let mut events = [EventStore::new_local()];
+        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        for event in [TrackEvent::End, TrackEvent::Error] {
+            events[0].add_event(
+                EventData::new(Event::Track(event), Record(event, Arc::clone(&order))),
+                Duration::ZERO,
+            );
+        }
+
+        // Each driver has a fresh event store.
+        for _ in 0..48 {
+            let mut global = GlobalEvents::default();
+            global.fire_track_event(mode.as_track_event(), 0);
+            for event in mode.also_fired_track_events().unwrap() {
+                global.fire_track_event(event, 0);
+            }
+            for _ in 0..2 {
+                global
+                    .tick(&mut events, &mut states, &mut handles, &[true])
+                    .await;
+            }
+            assert_eq!(*order.lock(), [TrackEvent::Error, TrackEvent::End]);
+            order.lock().clear();
         }
     }
 

@@ -322,8 +322,8 @@ impl AsyncAdapterStream {
     fn check_dropped(&self) -> IoResult<()> {
         if self.is_dropped_and_clear() {
             Err(IoError::new(
-                IoErrorKind::UnexpectedEof,
-                "Async half was dropped.",
+                IoErrorKind::BrokenPipe,
+                "media source disconnected before EOF",
             ))
         } else {
             Ok(())
@@ -559,6 +559,32 @@ mod tests {
         assert_eq!(err.kind(), IoErrorKind::ConnectionAborted);
         assert!(start.elapsed() < Duration::from_secs(1));
         cancel.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_resume_does_not_report_clean_eof() {
+        struct Broken;
+        impl AsyncRead for Broken {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<IoResult<()>> {
+                std::task::Poll::Ready(Err(IoErrorKind::ConnectionReset.into()))
+            }
+        }
+        let source = crate::input::AsyncReadOnlySource::new(Broken);
+        let mut stream = AsyncAdapterStream::new(Box::new(source), 8);
+        let err = tokio::task::spawn_blocking(move || stream.read(&mut [0]).unwrap_err())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                err.kind(),
+                IoErrorKind::ConnectionReset | IoErrorKind::BrokenPipe
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

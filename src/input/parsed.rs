@@ -1,4 +1,8 @@
-use symphonia_core::{codecs::Decoder, formats::FormatReader, probe::ProbedMetadata};
+use symphonia_core::{
+    codecs::Decoder,
+    formats::{FormatReader, Packet},
+    probe::ProbedMetadata,
+};
 
 /// An audio file which has had its headers parsed and decoder state built.
 pub struct Parsed {
@@ -8,6 +12,9 @@ pub struct Parsed {
     /// Additionally, this exposes container-level and per track metadata which
     /// have been extracted.
     pub format: Box<dyn FormatReader>,
+
+    /// The first packet selected by a forward-only seek, before decoding.
+    pub pending_packet: Option<Packet>,
 
     /// Decoder state for the chosen track.
     pub decoder: Box<dyn Decoder>,
@@ -28,4 +35,12 @@ pub struct Parsed {
     /// If set to false, Songbird will attempt to recreate the input if
     /// it must seek backwards.
     pub supports_backseek: bool,
+}
+
+impl Parsed {
+    pub(crate) fn next_packet(&mut self) -> symphonia_core::errors::Result<Packet> {
+        self.pending_packet
+            .take()
+            .map_or_else(|| self.format.next_packet(), Ok)
+    }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use symphonia_core::{codecs::CODEC_TYPE_AAC, errors::Error as SymphError};
 
 /// Mix a track's audio stream into either the shared mixing buffer, or directly into the output
 /// packet ("passthrough") when possible.
@@ -52,60 +53,78 @@ pub fn mix_symph_indiv(
     let mut resample_in_progress = false;
     let mut track_status = MixStatus::Live;
     let codec_type = input.decoder.codec_params().codec;
+    let mut skipped = None;
 
     resample_scratch.clear();
 
-    while samples_written != MONO_FRAME_SIZE {
-        // fetch a packet: either in progress, passthrough (early exit), or
-        let source_packet = if local_state.inner_pos != 0 {
-            Some(input.decoder.last_decoded())
-        } else if let Ok(pkt) = input.format.next_packet() {
-            if pkt.track_id() != input.track_id {
-                continue;
+    'mix: while samples_written != MONO_FRAME_SIZE {
+        let source_packet = 'packet: {
+            if local_state.inner_pos != 0 {
+                break 'packet Some(input.decoder.last_decoded());
             }
-
-            let buf = pkt.buf();
-
-            // Opus packet passthrough special case.
-            if codec_type == CODEC_TYPE_OPUS && local_state.passthrough != Passthrough::Block {
+            let pkt = match input.next_packet() {
+                Ok(pkt) => pkt,
+                Err(SymphError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    track_status = skipped.take().map_or(MixStatus::Ended, MixStatus::Errored);
+                    break 'packet None;
+                },
+                Err(err) => {
+                    if let SymphError::IoError(io) = &err {
+                        tracing::warn!(kind = ?io.kind(), "media read failed");
+                    }
+                    track_status = MixStatus::Errored(err);
+                    break 'packet None;
+                },
+            };
+            if pkt.track_id() != input.track_id {
+                continue 'mix;
+            }
+            if codec_type == CODEC_TYPE_OPUS
+                && local_state.passthrough != Passthrough::Block
+                && samples_written == 0
+            {
                 if let Some(slot) = opus_slot.as_mut() {
-                    let sample_ct = if buf.is_empty() || buf.len() > i32::MAX as usize {
-                        None
-                    } else {
-                        Some(crate::driver::opus::packet::get_nb_samples(
-                            buf,
-                            SAMPLE_RATE,
-                        ))
-                    };
-
-                    // We don't actually block passthrough until a few violations are
-                    // seen. The main one is that most Opus tracks end on a sub-20ms
-                    // frame, particularly on Youtube.
-                    // However, a frame that's bigger than the target buffer is an instant block.
-                    let buf_size_fatal = buf.len() >= slot.len();
-
-                    if match sample_ct {
-                        Some(Ok(MONO_FRAME_SIZE)) => true,
-                        _ => !local_state.record_and_check_passthrough_strike_final(buf_size_fatal),
-                    } {
-                        slot.write_all(buf)
-                            .expect("Bounds check performed, and failure will block passthrough.");
-
+                    let buf = pkt.buf();
+                    let fits = buf.len() <= slot.len();
+                    if fits
+                        && matches!(
+                            crate::driver::opus::packet::get_nb_samples(buf, SAMPLE_RATE),
+                            Ok(MONO_FRAME_SIZE)
+                        )
+                    {
+                        slot[..buf.len()].copy_from_slice(buf);
                         return (MixType::Passthrough(buf.len()), MixStatus::Live);
                     }
+                    local_state.record_passthrough_strike(!fits);
                 }
             }
-
-            input
-                .decoder
-                .decode(&pkt)
-                .map_err(|e| {
-                    track_status = e.into();
-                })
-                .ok()
-        } else {
-            track_status = MixStatus::Ended;
-            None
+            match input.decoder.decode(&pkt) {
+                Ok(audio) => {
+                    skipped = None;
+                    Some(audio)
+                },
+                Err(err @ SymphError::DecodeError(_))
+                    if codec_type == CODEC_TYPE_AAC && skipped.is_none() =>
+                {
+                    // Skip one damaged packet, keeping the error if no audio follows.
+                    tracing::debug!(
+                        timestamp = pkt.ts(),
+                        bytes = pkt.buf().len(),
+                        "skipping damaged AAC packet"
+                    );
+                    skipped = Some(err);
+                    continue 'mix;
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        timestamp = pkt.ts(),
+                        bytes = pkt.buf().len(),
+                        "audio packet decode failed"
+                    );
+                    track_status = MixStatus::Errored(err);
+                    None
+                },
+            }
         };
 
         // Cleanup: failed to get the next packet, but still have to convert and mix scratch.
@@ -487,3 +506,6 @@ where
 
     len
 }
+
+#[cfg(test)]
+mod tests;

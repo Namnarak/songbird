@@ -42,7 +42,6 @@ use rand::random;
 use rubato::{FftFixedOut, Resampler};
 use std::{
     collections::VecDeque,
-    io::Write,
     result::Result as StdResult,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
@@ -540,6 +539,25 @@ impl Mixer {
             .iter()
             .filter(|t| t.playing.is_playing())
             .count();
+        if self
+            .tracks
+            .iter()
+            .zip(&self.track_actions)
+            .any(|(track, action)| {
+                action.seek_point.is_some() && (playing_ct == 0 || track.playing.is_playing())
+            })
+        {
+            self.filter_ring.clear();
+            for filter in &mut self.filters {
+                filter.reset();
+            }
+        }
+        let filter_tail_pending = playing_ct == 0
+            && (!self.filter_ring.is_empty()
+                || self
+                    .filters
+                    .iter()
+                    .any(|filter| !filter.is_idle() && filter.has_pending()));
         for (i, (track, action)) in self
             .tracks
             .iter_mut()
@@ -603,6 +621,10 @@ impl Mixer {
                 .get_mut(i)
                 .expect("Tried to remove an illegal track index.");
 
+            if matches!(track.playing, PlayMode::End) && filter_tail_pending {
+                i += 1;
+                continue;
+            }
             if track.playing.is_done() {
                 let p_state = track.playing.clone();
                 let track = self.tracks.swap_remove(i);
@@ -1234,7 +1256,14 @@ impl Mixer {
             self.symph_mix.render_reserved(Some(MONO_FRAME_SIZE));
             self.resample_scratch.clear();
 
+            let had_playing = self.tracks.iter().any(|track| track.playing.is_playing());
             let mixed = self.mix_tracks(packet);
+            let last_track_ended = had_playing
+                && self.tracks.iter().all(|track| !track.playing.is_playing())
+                && self
+                    .tracks
+                    .iter()
+                    .any(|track| matches!(track.playing, PlayMode::End));
             match mixed {
                 MixType::MixedPcm(n) if n > 0 => {
                     self.sample_buffer.copy_interleaved_typed(&self.symph_mix);
@@ -1248,15 +1277,18 @@ impl Mixer {
                     self.apply_filter_chain();
                     self.filter_ring.extend(self.filter_scratch_a.drain(..));
                 },
-                MixType::MixedPcm(_) => {
-                    if !self.drain_pending_filters(channels) {
-                        break;
-                    }
-                },
+                MixType::MixedPcm(_) => {},
                 MixType::Passthrough(_) => {
                     // Passthrough is disabled when active filters are present.
                     break;
                 },
+            }
+            if last_track_ended {
+                for filter in &mut self.filters {
+                    filter.finish();
+                }
+            } else if matches!(mixed, MixType::MixedPcm(0)) {
+                break;
             }
         }
 
@@ -1418,9 +1450,73 @@ mod filter_tests {
             frames
         }
 
+        fn finish(&mut self) {
+            self.pending.extend([0.5; STEREO_FRAME_SIZE * 2]);
+        }
+
         fn reset(&mut self) {
             self.pending.clear();
         }
+    }
+
+    fn filtered_frame(queue_next: bool) -> (Mixer, crate::tracks::TrackHandle) {
+        use crate::input::{
+            codecs::{get_codec_registry, get_probe},
+            RawAdapter,
+        };
+        let (mut mixer, _listeners) = Mixer::mock(Handle::current(), false);
+        mixer.prevent_events = true;
+        let bytes = vec![0; STEREO_FRAME_SIZE * 4];
+        let Input::Live(raw, _) =
+            Input::from(RawAdapter::new(std::io::Cursor::new(bytes), 48000, 2))
+        else {
+            unreachable!()
+        };
+        let live = raw.promote(get_codec_registry(), get_probe()).unwrap();
+        let (handle, ctx) = crate::tracks::Track::from(Input::Live(live, None)).into_context();
+        mixer.add_track(ctx).unwrap();
+        if queue_next {
+            let (_, queued) = crate::tracks::Track::from(Input::from(Vec::<u8>::new()))
+                .pause()
+                .into_context();
+            mixer.add_track(queued).unwrap();
+        }
+        mixer.filters.push(Box::new(BufferedStretchFilter {
+            calls: Arc::default(),
+            pending: VecDeque::new(),
+        }));
+        (mixer, handle)
+    }
+
+    #[tokio::test]
+    async fn filter_boundary_drains_tail_before_end() {
+        let (mut mixer, _handle) = filtered_frame(true);
+        let queued_id = mixer.track_handles[1].uuid();
+        for tick in 1..=4 {
+            assert_eq!(
+                mixer.mix_with_filters(&mut [0; VOICE_PACKET_MAX]),
+                MixType::MixedPcm(MONO_FRAME_SIZE),
+                "tick {tick}"
+            );
+            mixer.audio_commands_events().unwrap();
+            assert_eq!(mixer.tracks.len(), if tick == 4 { 1 } else { 2 });
+            assert!(mixer
+                .track_handles
+                .iter()
+                .any(|handle| handle.uuid() == queued_id));
+        }
+    }
+
+    #[tokio::test]
+    async fn filter_boundary_seek_discards_old_samples() {
+        let (mut mixer, handle) = filtered_frame(false);
+        mixer.mix_with_filters(&mut [0; VOICE_PACKET_MAX]);
+        assert!(mixer.filters[0].has_pending());
+        mixer.filter_ring.push_back(0.25);
+        drop(handle.seek(Duration::ZERO));
+        mixer.audio_commands_events().unwrap();
+        assert!(mixer.filter_ring.is_empty());
+        assert!(!mixer.filters[0].has_pending());
     }
 
     struct CounterHandler(Arc<AtomicUsize>);
