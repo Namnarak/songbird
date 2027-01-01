@@ -10,8 +10,8 @@ use parking_lot::Mutex;
 use pin_project::pin_project;
 use reqwest::{
     header::{
-        HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE,
-        RETRY_AFTER,
+        HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG,
+        IF_RANGE, LAST_MODIFIED, RANGE, RETRY_AFTER,
     },
     Client, StatusCode,
 };
@@ -106,7 +106,11 @@ impl HttpRequest {
         request
     }
 
-    async fn create_stream(&mut self, offset: Option<u64>) -> Result<HttpStream, AudioStreamError> {
+    async fn create_stream(
+        &self,
+        offset: Option<u64>,
+        previous_len: Option<u64>,
+    ) -> Result<HttpStream, AudioStreamError> {
         let mut resp = if let Some(routes) = &self.routes {
             let url = reqwest::Url::parse(&self.request)
                 .map_err(|err| AudioStreamError::Fail(Box::new(err)))?;
@@ -149,7 +153,11 @@ impl HttpRequest {
         }
 
         let requested_offset = offset.unwrap_or(0);
-        if requested_offset > 0 && status != StatusCode::PARTIAL_CONTENT {
+        let prior = self.headers.get(IF_RANGE);
+        if (requested_offset > 0 || (offset.is_some() && prior.is_some()))
+            && status != StatusCode::PARTIAL_CONTENT
+        {
+            tracing::warn!(offset = requested_offset, "HTTP media range ignored");
             let msg: Box<dyn std::error::Error + Send + Sync + 'static> =
                 "server ignored byte-range seek request".into();
             return Err(AudioStreamError::Fail(msg));
@@ -173,24 +181,47 @@ impl HttpRequest {
         } else {
             let headers = resp.headers();
 
-            let len = if status == StatusCode::PARTIAL_CONTENT {
-                headers
-                    .get(CONTENT_RANGE)
-                    .and_then(|val| val.to_str().ok())
-                    .and_then(parse_content_range_total)
-            } else {
-                headers
-                    .get(CONTENT_LENGTH)
-                    .and_then(|val| val.to_str().ok())
-                    .and_then(|val| val.parse().ok())
-            };
+            let (len, end) = response_bounds(status, headers, requested_offset, previous_len)?;
+            let validator = headers
+                .get(ETAG)
+                .filter(|tag| tag.as_bytes().starts_with(b"\""))
+                .or_else(|| headers.get(LAST_MODIFIED));
+            if previous_len.zip(len).is_some_and(|(old, new)| old != new)
+                || end
+                    .zip(previous_len.or(self.content_length))
+                    .is_some_and(|(end, max)| end > max)
+                || prior.is_some_and(|old| {
+                    let name = if old.as_bytes().starts_with(b"\"") {
+                        ETAG
+                    } else {
+                        LAST_MODIFIED
+                    };
+                    headers.get(name).is_some_and(|new| old != new)
+                })
+            {
+                tracing::warn!(
+                    offset = requested_offset,
+                    ?previous_len,
+                    ?len,
+                    "HTTP media representation changed"
+                );
+                return Err(AudioStreamError::Fail(
+                    "HTTP media representation changed".into(),
+                ));
+            }
 
             let accepts_ranges = status == StatusCode::PARTIAL_CONTENT
                 || headers
                     .get(ACCEPT_RANGES)
                     .and_then(|a| a.to_str().ok())
                     .is_some_and(|a| a.eq_ignore_ascii_case("bytes"));
-            let resume = accepts_ranges.then(|| self.clone());
+            let resume = accepts_ranges.then(|| {
+                let mut request = self.clone();
+                if let Some(value) = validator {
+                    request.headers.insert(IF_RANGE, value.clone());
+                }
+                request
+            });
 
             let stream = Box::new(StreamReader::new(
                 resp.bytes_stream()
@@ -201,6 +232,8 @@ impl HttpRequest {
                 stream,
                 len,
                 pos: requested_offset,
+                end,
+                retried_at: None,
                 resume,
                 seek: Mutex::new(StreamSeekState::Idle),
             })
@@ -208,9 +241,60 @@ impl HttpRequest {
     }
 }
 
-fn parse_content_range_total(header: &str) -> Option<u64> {
-    let (_, total) = header.split_once('/')?;
-    total.trim().parse().ok()
+fn response_bounds(
+    status: StatusCode,
+    headers: &HeaderMap,
+    requested_offset: u64,
+    previous_len: Option<u64>,
+) -> Result<(Option<u64>, Option<u64>), AudioStreamError> {
+    let content_length = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let (len, end) = if status == StatusCode::PARTIAL_CONTENT {
+        let (end, total) = headers
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|header| checked_range(header, requested_offset, content_length))
+            .ok_or_else(|| {
+                tracing::warn!(
+                    offset = requested_offset,
+                    ?content_length,
+                    "invalid HTTP media range"
+                );
+                AudioStreamError::Fail("missing or inconsistent HTTP media range".into())
+            })?;
+        (total.or(previous_len), Some(end))
+    } else {
+        (content_length, None)
+    };
+    Ok((len, end))
+}
+
+// The end stored by the reader is exclusive.
+fn checked_range(
+    header: &str,
+    offset: u64,
+    content_length: Option<u64>,
+) -> Option<(u64, Option<u64>)> {
+    let (unit, rest) = header.split_once(' ')?;
+    let (span, total) = rest.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    let end = end.parse::<u64>().ok()?.checked_add(1)?;
+    let total = if total == "*" {
+        None
+    } else {
+        Some(total.parse::<u64>().ok()?)
+    };
+    if !unit.eq_ignore_ascii_case("bytes")
+        || start.parse::<u64>().ok()? != offset
+        || end <= offset
+        || total.is_some_and(|size| end > size)
+        || content_length.is_some_and(|size| size != end - offset)
+    {
+        return None;
+    }
+    Some((end, total))
 }
 
 enum StreamSeekState {
@@ -229,6 +313,8 @@ struct HttpStream {
     stream: Box<dyn AsyncRead + Send + Sync + Unpin>,
     len: Option<u64>,
     pos: u64,
+    end: Option<u64>,
+    retried_at: Option<u64>,
     resume: Option<HttpRequest>,
     seek: Mutex<StreamSeekState>,
 }
@@ -241,11 +327,28 @@ impl AsyncRead for HttpStream {
     ) -> Poll<IoResult<()>> {
         let this = self.project();
         let before = buf.filled().len();
-        let res = ready!(AsyncRead::poll_read(this.stream, cx, buf));
-        if res.is_ok() {
-            *this.pos += (buf.filled().len() - before) as u64;
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
-        Poll::Ready(res)
+        ready!(AsyncRead::poll_read(this.stream, cx, buf))?;
+        let n = (buf.filled().len() - before) as u64;
+        if let Some(end) = *this.end {
+            let remaining = end.saturating_sub(*this.pos);
+            if n > remaining || (n == 0 && remaining > 0) {
+                buf.set_filled(before);
+                tracing::warn!(
+                    offset = *this.pos,
+                    end,
+                    "HTTP media body disagrees with range"
+                );
+                return Poll::Ready(Err(IoError::new(
+                    IoErrorKind::InvalidData,
+                    "HTTP media range length mismatch",
+                )));
+            }
+        }
+        *this.pos += n;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -282,12 +385,13 @@ impl AsyncSeek for HttpStream {
             }
         }
 
-        let Some(mut req) = self.resume.clone() else {
+        let Some(req) = self.resume.clone() else {
             return Err(IoErrorKind::Unsupported.into());
         };
+        let len = self.len;
         *self.seek.lock() = StreamSeekState::Pending {
             target,
-            fut: Box::pin(async move { req.create_stream(Some(target)).await }),
+            fut: Box::pin(async move { req.create_stream(Some(target), len).await }),
         };
         Ok(())
     }
@@ -299,6 +403,7 @@ impl AsyncSeek for HttpStream {
             StreamSeekState::Ready(res) => Poll::Ready(res),
             StreamSeekState::Eof(total) => {
                 self.stream = Box::new(tokio::io::empty());
+                self.end = None;
                 self.pos = total;
                 Poll::Ready(Ok(total))
             },
@@ -308,11 +413,7 @@ impl AsyncSeek for HttpStream {
                     Poll::Pending
                 },
                 Poll::Ready(Ok(next)) => {
-                    self.stream = next.stream;
-                    if next.len.is_some() {
-                        self.len = next.len;
-                    }
-                    self.pos = target;
+                    self.set(next);
                     Poll::Ready(Ok(target))
                 },
                 Poll::Ready(Err(err)) => Poll::Ready(Err(IoError::other(err))),
@@ -335,11 +436,16 @@ impl AsyncMediaSource for HttpStream {
         &mut self,
         offset: u64,
     ) -> Result<Box<dyn AsyncMediaSource>, AudioStreamError> {
-        if let Some(resume) = &mut self.resume {
-            resume
-                .create_stream(Some(offset))
-                .await
-                .map(|a| Box::new(a) as Box<dyn AsyncMediaSource>)
+        if self.retried_at == Some(offset) {
+            tracing::warn!(offset, "HTTP media resume made no progress");
+            return Err(AudioStreamError::Fail(
+                "HTTP media resume made no progress".into(),
+            ));
+        }
+        if let Some(resume) = &self.resume {
+            let mut next = resume.create_stream(Some(offset), self.len).await?;
+            next.retried_at = Some(offset);
+            Ok(Box::new(next))
         } else {
             Err(AudioStreamError::Unsupported)
         }
@@ -355,7 +461,7 @@ impl Compose for HttpRequest {
     async fn create_async(
         &mut self,
     ) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
-        self.create_stream(None).await.map(|input| {
+        self.create_stream(None, None).await.map(|input| {
             let stream = AsyncAdapterStream::new(Box::new(input), 256 * 1024);
 
             AudioStream {
@@ -376,66 +482,4 @@ impl From<HttpRequest> for Input {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        constants::test_data::{HTTP_OPUS_TARGET, HTTP_TARGET, HTTP_WEBM_TARGET},
-        input::input_tests::*,
-    };
-
-    #[tokio::test]
-    #[ntest::timeout(10_000)]
-    async fn http_track_plays() {
-        track_plays_mixed(|| HttpRequest::new(Client::new(), HTTP_TARGET.into())).await;
-    }
-
-    #[tokio::test]
-    #[ntest::timeout(10_000)]
-    async fn http_forward_seek_correct() {
-        forward_seek_correct(|| HttpRequest::new(Client::new(), HTTP_TARGET.into())).await;
-    }
-
-    #[tokio::test]
-    #[ntest::timeout(10_000)]
-    async fn http_backward_seek_correct() {
-        backward_seek_correct(|| HttpRequest::new(Client::new(), HTTP_TARGET.into())).await;
-    }
-
-    // NOTE: this covers youtube audio in a non-copyright-violating way, since
-    // those depend on an HttpRequest internally anyhow.
-    #[tokio::test]
-    #[ntest::timeout(10_000)]
-    async fn http_opus_track_plays() {
-        track_plays_passthrough(|| HttpRequest::new(Client::new(), HTTP_OPUS_TARGET.into())).await;
-    }
-
-    #[tokio::test]
-    #[ntest::timeout(10_000)]
-    async fn http_opus_forward_seek_correct() {
-        forward_seek_correct(|| HttpRequest::new(Client::new(), HTTP_OPUS_TARGET.into())).await;
-    }
-
-    #[tokio::test]
-    #[ntest::timeout(10_000)]
-    async fn http_opus_backward_seek_correct() {
-        backward_seek_correct(|| HttpRequest::new(Client::new(), HTTP_OPUS_TARGET.into())).await;
-    }
-
-    #[tokio::test]
-    #[ntest::timeout(10_000)]
-    async fn http_webm_track_plays() {
-        track_plays_passthrough(|| HttpRequest::new(Client::new(), HTTP_WEBM_TARGET.into())).await;
-    }
-
-    #[tokio::test]
-    #[ntest::timeout(10_000)]
-    async fn http_webm_forward_seek_correct() {
-        forward_seek_correct(|| HttpRequest::new(Client::new(), HTTP_WEBM_TARGET.into())).await;
-    }
-
-    #[tokio::test]
-    #[ntest::timeout(10_000)]
-    async fn http_webm_backward_seek_correct() {
-        backward_seek_correct(|| HttpRequest::new(Client::new(), HTTP_WEBM_TARGET.into())).await;
-    }
-}
+mod tests;
