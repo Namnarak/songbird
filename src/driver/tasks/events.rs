@@ -4,7 +4,7 @@ use crate::{
     tracks::{ReadyState, TrackHandle, TrackState},
 };
 use flume::Receiver;
-use tracing::{debug, info, instrument, trace};
+use tracing::{debug, instrument, trace};
 
 #[instrument(skip(evt_rx))]
 pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
@@ -18,11 +18,11 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
     while let Ok(msg) = evt_rx.recv_async().await {
         match msg {
             EventMessage::AddGlobalEvent(data) => {
-                info!("Global event added.");
+                debug!("Global event added.");
                 global.add_event(data);
             },
             EventMessage::AddTrackEvent(i, data) => {
-                info!("Adding event to track {}.", i);
+                debug!("Adding event to track {}.", i);
 
                 let event_store = events
                     .get_mut(i)
@@ -52,7 +52,7 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
                 handles.push(handle);
                 clock_updated.push(false);
 
-                info!("Event state for track {} added", events.len());
+                debug!("Event state for track {} added", events.len());
             },
             EventMessage::ChangeState(i, change) => {
                 let max_states = states.len();
@@ -131,7 +131,7 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
                 }
             },
             EventMessage::RemoveAllTracks => {
-                info!("Event state for all tracks removed.");
+                debug!("Event state for all tracks removed.");
 
                 events.clear();
                 states.clear();
@@ -148,7 +148,7 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
                 let mut i = 0;
                 while i < states.len() {
                     if states[i].playing.is_done() {
-                        info!("Event state for track {} of {} removed.", i, events.len());
+                        debug!("Event state for track {} of {} removed.", i, events.len());
 
                         events.swap_remove(i);
                         states.swap_remove(i);

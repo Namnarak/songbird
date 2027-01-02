@@ -2,7 +2,7 @@ use std::{collections::HashMap, time::Duration};
 
 use nohash_hasher::{BuildNoHashHasher, IntMap};
 use tokio::time::{Instant as TokInstant, Interval};
-use tracing::info;
+use tracing::debug;
 
 use super::*;
 
@@ -103,7 +103,7 @@ impl Idle {
                             Ok(true) | Err(()) => self.to_cull.push(id),
                         }
                     } else {
-                        info!("Received post-cull message for {id:?}, discarding.");
+                        debug!("Received post-cull message for {id:?}, discarding.");
                     }
                 },
                 Ok(SchedulerMessage::Overspill(worker_id, id, task)) => {

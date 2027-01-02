@@ -267,7 +267,7 @@ impl AsyncAdapterStream {
                 match self.resp_rx.try_recv() {
                     Ok(msg) => Some(msg),
                     Err(TryRecvError::Disconnected) => None,
-                    Err(TryRecvError::Empty) => with_wait_slot(timeout, |timeout| {
+                    Err(TryRecvError::Empty) => with_wait_slot(|| {
                         let start = Instant::now();
                         loop {
                             let remaining = timeout.saturating_sub(start.elapsed());

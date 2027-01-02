@@ -1,4 +1,4 @@
-use std::{cell::RefCell, time::Duration};
+use std::cell::RefCell;
 
 type ReadWaitHook = Box<dyn Fn(bool) -> bool>;
 
@@ -20,7 +20,7 @@ pub(crate) fn with_read_wait_hook<R>(
     job()
 }
 
-pub(super) fn with_wait_slot<R>(timeout: Duration, wait: impl FnOnce(Duration) -> R) -> R {
+pub(super) fn with_wait_slot<R>(wait: impl FnOnce() -> R) -> R {
     struct OccupiedSlot;
     impl Drop for OccupiedSlot {
         fn drop(&mut self) {
@@ -32,13 +32,7 @@ pub(super) fn with_wait_slot<R>(timeout: Duration, wait: impl FnOnce(Duration) -
         }
     }
 
-    match READ_WAIT.with(|hook| hook.borrow().as_ref().map(|hook| hook(true))) {
-        Some(true) => {
-            let _slot = OccupiedSlot;
-            wait(timeout)
-        },
-        // Bound a wait that would otherwise remove a regular worker under saturation.
-        Some(false) => wait(timeout.min(Duration::from_millis(250))),
-        None => wait(timeout),
-    }
+    let occupied = READ_WAIT.with(|hook| hook.borrow().as_ref().is_some_and(|hook| hook(true)));
+    let _slot = if occupied { Some(OccupiedSlot) } else { None };
+    wait()
 }

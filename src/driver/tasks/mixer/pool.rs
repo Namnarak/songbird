@@ -416,19 +416,17 @@ mod tests {
             "healthy work waited for unrelated async reads"
         );
 
-        let (reader, writer) = tokio::io::duplex(8);
-        writers.push(writer);
+        let (reader, mut writer) = tokio::io::duplex(8);
         let mut source = AsyncAdapterStream::new(Box::new(AsyncReadOnlySource::new(reader)), 8);
         let (sent, received) = flume::bounded(1);
         assert!(pool.execute_source(Instant::now(), move || {
             sent.send(source.read(&mut [0; 1])).unwrap();
         }));
+        use tokio::io::AsyncWriteExt;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        writer.write_all(&[1]).await.unwrap();
         let result = tokio::time::timeout(Duration::from_secs(1), received.recv_async()).await;
-        drop(writers);
-        assert_eq!(
-            result.unwrap().unwrap().unwrap_err().kind(),
-            io::ErrorKind::TimedOut
-        );
+        assert_eq!(result.unwrap().unwrap().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -481,11 +479,11 @@ mod tests {
                 .unwrap();
         });
 
-        let (elapsed, mode) = tokio::time::timeout(Duration::from_secs(3), rx.recv_async())
+        let (elapsed, mode) = tokio::time::timeout(Duration::from_secs(18), rx.recv_async())
             .await
             .unwrap()
             .unwrap();
-        assert!(elapsed >= Duration::from_millis(250));
+        assert!(elapsed >= Duration::from_secs(15));
         let PlayMode::Errored(PlayError::Decode(err)) = mode else {
             panic!("saturated read returned {mode:?} after {elapsed:?}")
         };

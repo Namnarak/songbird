@@ -44,16 +44,31 @@ impl HttpClient {
         policy: Arc<dyn HttpEgressPolicy>,
         scoped_origins: Vec<Url>,
     ) -> Result<Self, AudioStreamError> {
+        Self::with_policy_and_proxy(timeout, policy, scoped_origins, None)
+    }
+
+    /// Use the configured proxy for public streams, including range reopens.
+    pub fn with_policy_and_proxy(
+        timeout: Duration,
+        policy: Arc<dyn HttpEgressPolicy>,
+        scoped_origins: Vec<Url>,
+        proxy: Option<&Url>,
+    ) -> Result<Self, AudioStreamError> {
         let build = |scope: Option<Url>| {
             let resolver = Resolver {
                 scope: scope.clone(),
                 policy: policy.clone(),
             };
             let guard = policy.clone();
-            Self::builder(timeout)
-                .no_proxy()
-                .referer(false)
-                .dns_resolver(Arc::new(resolver))
+            let builder = Self::builder(timeout).no_proxy().referer(false);
+            let builder = match proxy.filter(|_| scope.is_none()) {
+                Some(url) => builder.proxy(
+                    reqwest::Proxy::all(url.as_str())
+                        .map_err(|e| AudioStreamError::Fail(Box::new(e.without_url())))?,
+                ),
+                None => builder.dns_resolver(Arc::new(resolver)),
+            };
+            builder
                 .redirect(Policy::custom(move |attempt| {
                     match guard.check_redirect(scope.as_ref(), attempt.previous(), attempt.url()) {
                         Ok(()) => attempt.follow(),

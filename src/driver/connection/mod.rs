@@ -125,7 +125,7 @@ impl Connection {
 
         let chosen_crypto = CryptoMode::negotiate(&ready.modes, Some(config.crypto_mode))?;
 
-        info!(
+        debug!(
             "Crypto scheme negotiation -- wanted {:?}. Chose {:?} from modes {:?}.",
             config.crypto_mode, chosen_crypto, ready.modes
         );
@@ -213,7 +213,7 @@ impl Connection {
 
         info!("Connected to: {}", info.endpoint);
 
-        info!("WS heartbeat duration {}ms.", hello.heartbeat_interval);
+        debug!("WS heartbeat duration {}ms.", hello.heartbeat_interval);
 
         #[cfg(feature = "receive")]
         let (udp_receiver_msg_tx, udp_receiver_msg_rx) = flume::unbounded();
